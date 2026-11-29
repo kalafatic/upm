@@ -10,6 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 
@@ -44,32 +45,56 @@ public final class EnrProxy {
         return p == null ? null : p.apiBase;
     }
 
-    public boolean available() {
+    /**
+     * Candidate ENR API bases. The standalone runtime publishes the native
+     * contract under {@code /api/v1}; the runtime embedded in EVO publishes the
+     * same family contract under {@code /enr/v1}. Both are valid providers.
+     */
+    private List<String> bases() {
         String base = base();
-        if (base == null) {
-            return false;
+        if (base == null || base.isBlank()) {
+            return List.of();
         }
-        String body = Probe.httpGet(base + "/health", 2500);
-        return body != null && body.contains("\"status\"");
+        LinkedHashSet<String> set = new LinkedHashSet<>();
+        set.add(base);
+        if (base.contains("/api/v1")) {
+            set.add(base.replace("/api/v1", "/enr/v1"));
+        }
+        if (base.contains("/enr/v1")) {
+            set.add(base.replace("/enr/v1", "/api/v1"));
+        }
+        return new ArrayList<>(set);
+    }
+
+    public boolean available() {
+        for (String base : bases()) {
+            String body = Probe.httpGet(base + "/health", 2500);
+            if (body != null && body.contains("\"status\"")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public Map<String, Object> get(String subPath) {
-        String base = base();
-        if (base == null) {
+        if (base() == null) {
             return err("ENR not configured");
         }
         if (!isSafeGet(subPath)) {
             return err("ENR path not allowed through UPM");
         }
-        String body = Probe.httpGet(base + subPath, 4000);
-        if (body == null) {
-            return err("ENR unreachable at " + base);
+        for (String base : bases()) {
+            String body = Probe.httpGet(base + subPath, 4000);
+            if (body == null) {
+                continue;
+            }
+            try {
+                return Json.obj(Json.parse(body));
+            } catch (Exception e) {
+                return err("Invalid ENR response: " + e.getMessage());
+            }
         }
-        try {
-            return Json.obj(Json.parse(body));
-        } catch (Exception e) {
-            return err("Invalid ENR response: " + e.getMessage());
-        }
+        return err("ENR unreachable at " + String.join(" or ", bases()));
     }
 
     private static boolean isSafeGet(String path) {
@@ -79,38 +104,45 @@ public final class EnrProxy {
     }
 
     public Map<String, Object> post(String subPath, String body) {
-        String base = base();
-        if (base == null) {
+        if (base() == null) {
             return err("ENR not configured");
         }
         boolean allowed = subPath.equals("/models/load") || subPath.equals("/models/unload");
         if (!allowed) {
             return err("ENR action not allowed through UPM");
         }
-        try {
-            HttpURLConnection conn = (HttpURLConnection) new URL(base + subPath).openConnection();
-            conn.setConnectTimeout(4000);
-            conn.setReadTimeout(60000);
-            conn.setRequestMethod("POST");
-            conn.setRequestProperty("Content-Type", "application/json");
-            conn.setDoOutput(true);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(body.getBytes(StandardCharsets.UTF_8));
-            }
-            int code = conn.getResponseCode();
-            InputStream in = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
-            String resp = in == null ? "" : new String(in.readAllBytes(), StandardCharsets.UTF_8);
-            conn.disconnect();
+        Map<String, Object> last = err("ENR unreachable");
+        for (String base : bases()) {
             try {
-                return Json.obj(Json.parse(resp));
-            } catch (Exception e) {
-                Map<String, Object> m = err(resp);
-                m.put("httpCode", code);
-                return m;
+                HttpURLConnection conn = (HttpURLConnection) new URL(base + subPath).openConnection();
+                conn.setConnectTimeout(4000);
+                conn.setReadTimeout(60000);
+                conn.setRequestMethod("POST");
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setDoOutput(true);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body.getBytes(StandardCharsets.UTF_8));
+                }
+                int code = conn.getResponseCode();
+                InputStream in = code >= 200 && code < 300
+                        ? conn.getInputStream() : conn.getErrorStream();
+                String resp = in == null ? "" : new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                conn.disconnect();
+                try {
+                    Map<String, Object> parsed = Json.obj(Json.parse(resp));
+                    if (code >= 200 && code < 300) {
+                        return parsed;
+                    }
+                    last = parsed;
+                } catch (Exception e) {
+                    last = err(resp);
+                    last.put("httpCode", code);
+                }
+            } catch (IOException e) {
+                last = err("ENR request failed: " + e.getMessage());
             }
-        } catch (IOException e) {
-            return err("ENR request failed: " + e.getMessage());
         }
+        return last;
     }
 
     private static Map<String, Object> err(String msg) {

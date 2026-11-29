@@ -72,7 +72,11 @@ public final class Ops {
                     return "{\"error\":\"Project " + projectId + " is stopping; wait until STOPPED.\"}";
                 }
             } else if ("stop".equals(type) || "restart".equals(type)) {
-                // allowed alongside runs
+                // Stop/Restart must also work while a runtime is still starting.
+                // Signal the active run operation so its readiness loop exits
+                // promptly instead of holding the process lifecycle lock for
+                // the full startup timeout.
+                cancelActiveRuntime(projectId);
             } else {
                 String current = projectOp.get(projectId);
                 if (current != null) {
@@ -106,6 +110,18 @@ public final class Ops {
         }
         t.start();
         return "{\"opId\":" + op.id + "}";
+    }
+
+    /** Cancels a run that is still in its startup/readiness phase. */
+    private void cancelActiveRuntime(String projectId) {
+        synchronized (state.ops) {
+            for (State.Op op : state.ops.values()) {
+                if (op.projectId.equals(projectId) && "run".equals(op.type)
+                        && op.status.equals("RUNNING")) {
+                    op.cancelRequested = true;
+                }
+            }
+        }
     }
 
     private void release(State.Op op) {
@@ -862,8 +878,16 @@ public final class Ops {
             err = "Interrupted";
         }
         if (err == null) {
-            state.finishOp(op, "SUCCEEDED", "Runtime started and reached READY ("
-                    + (lc != null ? lc.name : lcId) + ").", null);
+            State.ProjectState ps = state.stateFor(projectId);
+            if (ps.runtimeState.equals("EXTERNAL")) {
+                state.finishOp(op, "SUCCEEDED",
+                        "Runtime is already running externally ("
+                                + (lc != null ? lc.name : lcId) + "); UPM adopted it.",
+                        ps.externalDetail);
+            } else {
+                state.finishOp(op, "SUCCEEDED", "Runtime started and reached READY ("
+                        + (lc != null ? lc.name : lcId) + ").", null);
+            }
         } else if (op.cancelRequested) {
             state.finishOp(op, "CANCELLED", "Startup cancelled.", err);
         } else {
@@ -888,11 +912,11 @@ public final class Ops {
     private void runRestart(State.Op op, String projectId, String lcId) {
         Config.Project p = Main.currentConfig.project(projectId);
         State.ProjectState ps = state.stateFor(projectId);
-        Integer lastPort = ps.boundPort > 0 ? ps.boundPort : null;
         String lastLc = ps.launchConfig;
         op.phase = "Shutdown";
         op.task = "Stopping " + projectId + " (restart)";
-        String err = proc.stop(projectId, null);
+        String err = ps.runtimeState.equals("EXTERNAL")
+                ? proc.stopExternal(projectId) : proc.stop(projectId, null);
         if (err != null) {
             state.finishOp(op, "FAILED", "Restart failed at stop step.", err);
             return;
@@ -907,11 +931,16 @@ public final class Ops {
         Config.LaunchConfig cfg = p.launch(lc);
         op.phase = "Process creation";
         op.task = "Starting " + lc;
-        if (lastPort != null && cfg != null && cfg.readiness != null
+        // Never reuse the previous bound port as an override: the authoritative
+        // port comes from the launch configuration (ports file, config file or
+        // range). A stale bound port previously made restarts probe the wrong
+        // endpoint and time out.
+        int port = Probe.resolvePort(p, cfg, cfg == null ? 0 : cfg.port);
+        if (cfg != null && cfg.readiness != null && port > 0
                 && !"range".equals(cfg.readiness.resolve)) {
             long deadline = System.currentTimeMillis() + 30000;
             while (System.currentTimeMillis() < deadline
-                    && Probe.tcpOpen(cfg.readiness.host, lastPort, 600)) {
+                    && Probe.tcpOpen(cfg.readiness.host, port, 600)) {
                 try {
                     Thread.sleep(1000);
                 } catch (InterruptedException e) {
@@ -921,13 +950,20 @@ public final class Ops {
             }
         }
         try {
-            err = proc.start(p, cfg, lastPort, op);
+            err = proc.start(p, cfg, null, op);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             err = "Interrupted";
         }
         if (err == null) {
-            state.finishOp(op, "SUCCEEDED", "Restarted (" + lc + ", READY).", null);
+            State.ProjectState restarted = state.stateFor(projectId);
+            if (restarted.runtimeState.equals("EXTERNAL")) {
+                state.finishOp(op, "SUCCEEDED",
+                        "Server is provided by an external process; it was not restarted ("
+                                + restarted.externalDetail + ").", null);
+            } else {
+                state.finishOp(op, "SUCCEEDED", "Restarted (" + lc + ", READY).", null);
+            }
         } else {
             state.finishOp(op, "FAILED", "Restart failed at start step.", err);
         }
@@ -1018,7 +1054,8 @@ public final class Ops {
             Config.Project p = cfg.project(id);
             State.ProjectState ps = state.stateFor(id);
             op.task = "Launching " + id + " (" + (order.indexOf(id) + 1) + "/" + order.size() + ")";
-            if (ps.runtimeState.equals("READY") || ps.runtimeState.equals("RUNNING")) {
+            if (ps.runtimeState.equals("READY") || ps.runtimeState.equals("RUNNING")
+                    || ps.runtimeState.equals("EXTERNAL")) {
                 results.add(id + ": already running");
                 done++;
                 continue;
@@ -1028,10 +1065,11 @@ public final class Ops {
                 results.add(id + ": skipped (no launch configuration)");
                 continue;
             }
-            Integer port = ps.boundPort > 0 ? ps.boundPort : null;
             String err;
             try {
-                err = proc.start(p, lc, port, op);
+                // Do not reuse a stale bound port: each launch configuration
+                // resolves its authoritative port (or let its range scan run).
+                err = proc.start(p, lc, null, op);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 err = "Interrupted";
@@ -1112,7 +1150,8 @@ public final class Ops {
             Config.Project p = cfg.project(id);
             State.ProjectState ps = state.stateFor(id);
             op.task = "Launching " + id + " (" + (order.indexOf(id) + 1) + "/" + order.size() + ")";
-            if (ps.runtimeState.equals("READY") || ps.runtimeState.equals("RUNNING")) {
+            if (ps.runtimeState.equals("READY") || ps.runtimeState.equals("RUNNING")
+                    || ps.runtimeState.equals("EXTERNAL")) {
                 results.add(id + ": already running");
                 done++;
                 continue;
@@ -1122,10 +1161,11 @@ public final class Ops {
                 results.add(id + ": skipped (no launch configuration)");
                 continue;
             }
-            Integer port = ps.boundPort > 0 ? ps.boundPort : null;
             String err;
             try {
-                err = proc.start(p, lc, port, op);
+                // Do not reuse a stale bound port: each launch configuration
+                // resolves its authoritative port (or let its range scan run).
+                err = proc.start(p, lc, null, op);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 err = "Interrupted";
@@ -1246,7 +1286,8 @@ public final class Ops {
             Config.Project p = Main.currentConfig.project(id);
             State.ProjectState ps = state.stateFor(id);
             op.task = "Launching " + id + " (" + (order.indexOf(id) + 1) + "/" + order.size() + ")";
-            if (ps.runtimeState.equals("READY") || ps.runtimeState.equals("RUNNING")) {
+            if (ps.runtimeState.equals("READY") || ps.runtimeState.equals("RUNNING")
+                    || ps.runtimeState.equals("EXTERNAL")) {
                 results.add(id + ": already running");
                 done++;
                 continue;
@@ -1256,10 +1297,11 @@ public final class Ops {
                 results.add(id + ": skipped (no launch configuration)");
                 continue;
             }
-            Integer port = ps.boundPort > 0 ? ps.boundPort : null;
             String err;
             try {
-                err = proc.start(p, lc, port, op);
+                // Do not reuse a stale bound port: each launch configuration
+                // resolves its authoritative port (or let its range scan run).
+                err = proc.start(p, lc, null, op);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 err = "Interrupted";
@@ -1545,14 +1587,9 @@ public final class Ops {
         if (op == null || !op.status.equals("RUNNING")) {
             return false;
         }
-        if (op.type.equals("run")) {
-            op.cancelRequested = true;
-            State.ProjectState ps = state.projects.get(op.projectId);
-            if (ps != null && ps.runtimeState.equals("STARTING")) {
-                proc.stop(op.projectId, null);
-            }
-            return true;
-        }
+        // The operation thread owns process cleanup. Calling stop() from the
+        // HTTP thread would block on the process lifecycle lock until the
+        // startup readiness loop times out, so only signal cancellation.
         op.cancelRequested = true;
         return true;
     }

@@ -73,6 +73,7 @@ public final class Probe {
             return false;
         }
         Config.Readiness r = lc.readiness;
+        List<String> paths = readinessPaths(r);
         if ("range".equals(r.resolve)) {
             int start = r.port > 0 ? r.port : requestedPort;
             if (start <= 0) {
@@ -82,20 +83,86 @@ public final class Probe {
                 return false;
             }
             for (int port = start; port < start + 500; port++) {
-                if (httpProbe(r.host, port, r.path, r.expect)) {
+                if (httpProbeAny(r.host, port, paths, r.expect)) {
                     return true;
                 }
             }
             return false;
         }
         if (requestedPort > 0) {
-            if (httpProbe(r.host, requestedPort, r.path, r.expect)) {
+            if (httpProbeAny(r.host, requestedPort, paths, r.expect)) {
                 return true;
             }
         }
         int port = resolvePort(p, lc, requestedPort);
         if (port > 0 && port != requestedPort) {
-            return httpProbe(r.host, port, r.path, r.expect);
+            return httpProbeAny(r.host, port, paths, r.expect);
+        }
+        return false;
+    }
+
+    /**
+     * Compatibility aliases for the ENR family surface. The standalone ENR
+     * runtime (ai.enr) serves the native contract under {@code /api/v1} and
+     * {@code /health}, while the ENR runtime embedded in EVO serves the same
+     * service under {@code /enr/v1} and {@code /health}. Both are the same
+     * provider, so readiness must recognise either spelling.
+     */
+    private static List<String> readinessPaths(Config.Readiness r) {
+        List<String> paths = new ArrayList<>();
+        if (r.path != null && !r.path.isBlank()) {
+            paths.add(r.path);
+        }
+        List<String> aliases = new ArrayList<>();
+        for (String path : paths) {
+            if (path.startsWith("/api/v1/")) {
+                aliases.add("/enr/v1/" + path.substring("/api/v1/".length()));
+            } else if (path.startsWith("/enr/v1/")) {
+                aliases.add("/api/v1/" + path.substring("/enr/v1/".length()));
+            }
+        }
+        boolean enrFamily = paths.stream().anyMatch(
+                p -> p.startsWith("/api/v1") || p.startsWith("/enr/v1"));
+        if (enrFamily) {
+            aliases.add("/health");
+        }
+        for (String alias : aliases) {
+            if (!paths.contains(alias)) {
+                paths.add(alias);
+            }
+        }
+        return paths;
+    }
+
+    private static boolean httpProbeAny(String host, int port, List<String> paths, String expect) {
+        for (String path : paths) {
+            if (httpProbe(host, port, path, expect)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * True when the port serves a JSON health payload on one of the configured
+     * (or ENR-family alias) readiness paths. Used to verify service identity
+     * before adopting an externally-started provider; a generic HTTP 200 from
+     * an unrelated web application is not sufficient.
+     */
+    public static boolean jsonHealth(Config.Readiness r, int port) {
+        if (r == null || port <= 0) {
+            return false;
+        }
+        for (String path : readinessPaths(r)) {
+            String body = httpGet("http://" + r.host + ":" + port + path, 2500);
+            if (body == null) {
+                continue;
+            }
+            String t = body.strip();
+            if (t.startsWith("{") && (t.contains("\"status\"")
+                    || t.contains("\"application\""))) {
+                return true;
+            }
         }
         return false;
     }
@@ -150,16 +217,49 @@ public final class Probe {
         return dflt;
     }
 
+    /**
+     * Reads an integer from a YAML file. A dotted key ({@code server.port})
+     * resolves against the section hierarchy, so {@code server.port} never
+     * matches {@code web_server.port}. A bare key keeps the historic
+     * first-match behaviour for compatibility.
+     */
     private static int readYamlInt(Path f, String key) {
-        if (f == null || !Files.exists(f)) {
+        if (f == null || !Files.exists(f) || key == null || key.isBlank()) {
             return -1;
         }
         try {
+            List<String> sections = new ArrayList<>();
+            List<Integer> sectionIndents = new ArrayList<>();
+            boolean dotted = key.indexOf('.') >= 0;
             for (String line : Files.readAllLines(f)) {
+                if (line.isBlank() || line.stripLeading().startsWith("#")) {
+                    continue;
+                }
+                int indent = line.length() - line.stripLeading().length();
                 String t = line.strip();
-                if (t.startsWith(key + ":")) {
+                int colon = t.indexOf(':');
+                if (colon <= 0) {
+                    continue;
+                }
+                String name = t.substring(0, colon).strip();
+                String value = t.substring(colon + 1).strip();
+                while (!sections.isEmpty()
+                        && indent <= sectionIndents.get(sectionIndents.size() - 1)) {
+                    sections.remove(sections.size() - 1);
+                    sectionIndents.remove(sectionIndents.size() - 1);
+                }
+                if (value.isEmpty()) {
+                    sections.add(name);
+                    sectionIndents.add(indent);
+                    continue;
+                }
+                String full = sections.isEmpty() ? name
+                        : String.join(".", sections) + "." + name;
+                boolean match = dotted ? full.equals(key) : name.equals(key);
+                if (match) {
+                    String raw = value.split("\\s+#", 2)[0].strip();
                     try {
-                        return Integer.parseInt(t.substring(key.length() + 1).strip());
+                        return Integer.parseInt(raw);
                     } catch (NumberFormatException ignored) {
                         return -1;
                     }
@@ -171,8 +271,22 @@ public final class Probe {
         return -1;
     }
 
+    /** Owner of a listening TCP port. */
+    public record Owner(long pid, String cmdline) {
+    }
+
     /** Owner info of a listening TCP port (best effort, inode-based). */
     public static String ownerOf(int port) {
+        Owner owner = owner(port);
+        if (owner == null) {
+            return "";
+        }
+        return "pid " + owner.pid()
+                + (owner.cmdline().isBlank() ? "" : ": " + owner.cmdline());
+    }
+
+    /** Structured owner of a listening TCP port, or null when unidentifiable. */
+    public static Owner owner(int port) {
         String hex = String.format("%04X", port);
         List<String> inodes = new ArrayList<>();
         for (String file : List.of("/proc/net/tcp", "/proc/net/tcp6")) {
@@ -193,7 +307,7 @@ public final class Probe {
             }
         }
         if (inodes.isEmpty()) {
-            return "";
+            return null;
         }
         Path proc = Path.of("/proc");
         try (var stream = Files.list(proc)) {
@@ -217,8 +331,7 @@ public final class Probe {
                                                 ? Files.readString(pidDir.resolve("cmdline"))
                                                         .replace('\0', ' ').strip()
                                                 : "";
-                                        return "pid " + name
-                                                + (cmd.isEmpty() ? "" : ": " + cmd);
+                                        return new Owner(Long.parseLong(name), cmd);
                                     }
                                 }
                             } catch (IOException ignored) {
@@ -233,7 +346,7 @@ public final class Probe {
         } catch (IOException ignored) {
             // fall through
         }
-        return "";
+        return null;
     }
 
     /** HTTP GET helper returning body text or null. */

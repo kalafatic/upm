@@ -2453,11 +2453,11 @@ public final class Server {
         Set<Integer> listening = Ports.listeningPorts();
         for (Config.LaunchConfig lc : p.launchConfigs) {
             Map<String, Object> lm = lc.toJson();
-            Path launcher = Path.of(App.expandHome(lc.launcher));
-            if (!launcher.isAbsolute()) {
-                launcher = Path.of(p.repoDir, lc.launcher);
-            }
-            lm.put("launcherExists", Files.isExecutable(launcher));
+            // Templates such as {java25} must be expanded before checking the
+            // launcher. A packaged JAR is a regular file, not an executable.
+            lm.put("launcherExists", Proc.launcherReady(app.appDir, p, lc));
+            lm.put("launcherPath",
+                    Proc.launcherPath(app.appDir, p, lc.launcher).toString());
             lm.put("displayAvailable", System.getenv("DISPLAY") != null);
             int resolved = Probe.resolvePort(p, lc, lc.port);
             if (resolved > 0) {

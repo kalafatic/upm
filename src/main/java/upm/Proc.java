@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -22,8 +23,26 @@ public final class Proc {
     /** Own process group (set by Main); never signal this group. */
     static volatile long selfPgid = -1;
 
+    /** Cadence for detecting services started outside UPM while it runs. */
+    private static final long EXTERNAL_SCAN_INTERVAL_MS = 15_000L;
+
+    /**
+     * Tools whose command line may mention a repository path without being a
+     * service of that repository. Matching these as "external runtimes" would
+     * make Stop signal a shell, editor, grep or git process.
+     */
+    private static final Set<String> NON_SERVICE_EXECUTABLES = Set.of(
+            "bash", "sh", "zsh", "dash", "ksh", "fish",
+            "grep", "egrep", "fgrep", "rg", "ag", "ack",
+            "find", "fd", "tail", "head", "less", "more",
+            "cat", "sed", "awk", "gawk", "mawk",
+            "vi", "vim", "nvim", "nano", "emacs", "code",
+            "git", "ps", "ss", "lsof", "fuser",
+            "journalctl", "systemctl", "xterm", "gnome-terminal", "konsole");
+
     private final App app;
     private final State state;
+    private final Map<String, Long> lastExternalScan = new java.util.concurrent.ConcurrentHashMap<>();
 
     public Proc(App app, State state) {
         this.app = app;
@@ -90,18 +109,37 @@ public final class Proc {
                         + " (recovered from pid file).";
             }
         }
-        // External pre-existing process detection (owned by user, matches repo path).
+        int port = requestedPort(p, lc, portOverride);
+
+        // A previously adopted external service: keep it, or clear stale state.
+        if (ps.runtimeState.equals("EXTERNAL")) {
+            if (serviceVerified(p, lc, port)) {
+                adoptExternal(p, lc, ps, port);
+                return null;
+            }
+            ps.runtimeState = "STOPPED";
+            ps.pid = -1;
+            ps.externalDetail = "";
+            ps.startedAt = -1;
+            ps.readyAt = -1;
+        }
+
+        // External pre-existing service detection. The service identity is the
+        // configured readiness contract, not the process command line: an ENR
+        // runtime embedded in EVO (or any other pre-existing provider) must be
+        // recognised even though its command line does not contain the ENR repo.
+        if (port > 0 && serviceVerified(p, lc, port)) {
+            adoptExternal(p, lc, ps, port);
+            return null;
+        }
+
+        // A process of this project already owns its repository but the service
+        // is not ready yet (for example, it is still starting externally).
         String external = findExternal(p);
         if (external != null && !external.isBlank()) {
             ps.externalDetail = external;
-            boolean conflict = false;
-            int expected = requestedPort(p, lc, portOverride);
-            if (lc.readiness != null && expected > 0
-                    && Probe.tcpOpen(lc.readiness.host, expected, 800)) {
-                String owner = Probe.ownerOf(expected);
-                conflict = owner != null && owner.contains(p.repoDir);
-            }
-            if (conflict) {
+            if (lc.readiness != null && port > 0
+                    && Probe.tcpOpen(lc.readiness.host, port, 800)) {
                 ps.runtimeState = "EXTERNAL";
                 long extStart = earliestExternalStart(findExternalPids(p));
                 if (extStart > 0) {
@@ -127,7 +165,7 @@ public final class Proc {
         List<String> resolvedArgs = new ArrayList<>();
         String classpath = null;
         for (String a : lc.args) {
-            String ra = expandTemplates(a, p, launcher);
+            String ra = expandTemplates(a, p, app.appDir);
             if (ra.contains("{enrCp}")) {
                 if (classpath == null) {
                     classpath = enrClasspath(p);
@@ -140,40 +178,23 @@ public final class Proc {
             resolvedArgs.add(ra);
         }
 
-        int port = requestedPort(p, lc, portOverride);
-        // Deterministic-port servers: fail fast when the requested port is occupied.
-        boolean deterministic = lc.portFixed
-                && lc.readiness != null && !"range".equals(lc.readiness.resolve);
+        // Deterministic-port servers: fail fast when the requested port is
+        // occupied by something that does not answer the readiness contract.
+        boolean deterministic = lc.readiness != null
+                && !"range".equals(lc.readiness.resolve);
         if (port > 0 && deterministic && Probe.tcpOpen(lc.readiness.host, port, 800)) {
             String owner = Probe.ownerOf(port);
-            boolean ownerless = owner == null || owner.isBlank();
-            boolean sameProject = owner != null && owner.contains(p.repoDir);
-            if (!ownerless) {
-                ps.lastError = "Port " + port + " is already in use"
-                        + (sameProject ? " by a process of " + p.id : "")
-                        + " (owner: " + owner + "). These ports are deterministic.";
-                state.notify("error", p.id, "Port conflict", ps.lastError,
-                        sameProject
-                                ? "Stop the existing instance first."
-                                : "Use another launch configuration or a free explicit port.");
-                return ps.lastError;
-            }
-            long deadline = System.currentTimeMillis() + 15000;
-            while (System.currentTimeMillis() < deadline
-                    && Probe.tcpOpen(lc.readiness.host, port, 600)) {
-                try {
-                    Thread.sleep(1000);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-            }
-            if (Probe.tcpOpen(lc.readiness.host, port, 600)) {
-                ps.lastError = "Port " + port + " is still occupied after a grace wait.";
-                state.notify("error", p.id, "Port conflict", ps.lastError,
-                        "Use another launch configuration or a free explicit port.");
-                return ps.lastError;
-            }
+            ps.runtimeState = "FAILED";
+            ps.pid = -1;
+            ps.boundPort = port;
+            ps.lastError = "Port " + port + " is already in use"
+                    + (owner == null || owner.isBlank() ? "" : " (" + owner + ")")
+                    + ", but it could not be verified as " + p.id
+                    + " (readiness " + lc.readiness.path + "). "
+                    + p.id + " was not started.";
+            state.notify("error", p.id, "Port conflict", ps.lastError,
+                    "Stop the process using the port or configure another port.");
+            return ps.lastError;
         }
 
         List<String> args = new ArrayList<>(resolvedArgs.size());
@@ -201,7 +222,7 @@ public final class Proc {
         pb.redirectOutput(log.toFile());
         Map<String, String> envExpanded = new LinkedHashMap<>();
         for (Map.Entry<String, String> e : lc.env.entrySet()) {
-            envExpanded.put(e.getKey(), expandTemplates(e.getValue(), p, launcher));
+            envExpanded.put(e.getKey(), expandTemplates(e.getValue(), p, app.appDir));
         }
         String javaBin = envExpanded.containsKey("JAVA_HOME")
                 ? Path.of(envExpanded.get("JAVA_HOME"), "bin").toString()
@@ -343,13 +364,199 @@ public final class Proc {
     }
 
     private int requestedPort(Config.Project p, Config.LaunchConfig lc, Integer portOverride) {
-        if (portOverride != null && portOverride > 0) {
+        // A port override is only meaningful when the launch configuration
+        // actually substitutes {port}. Config-driven services (ports file,
+        // allocations file, enr.yaml) always use their authoritative port.
+        boolean acceptsPortArg = lc.args != null
+                && lc.args.stream().anyMatch(a -> a != null && a.contains("{port}"));
+        if (portOverride != null && portOverride > 0 && acceptsPortArg) {
             return portOverride;
         }
         if (lc.port > 0) {
             return lc.port;
         }
         return Probe.resolvePort(p, lc, 0);
+    }
+
+    /** True when the configured readiness contract is already served on the port. */
+    public static boolean serviceLive(Config.Project p, Config.LaunchConfig lc, int port) {
+        return p != null && lc != null && port > 0 && lc.readiness != null
+                && Probe.probeReady(p, lc, port);
+    }
+
+    /**
+     * Verifies that the service on the port really belongs to the project.
+     * A readiness status alone is insufficient: unrelated applications (for
+     * example a catch-all web UI) answer 200 on every path. Identity comes from
+     * the owning process command line, or for the ENR provider from a JSON
+     * health payload on the ENR family contract.
+     */
+    public static boolean serviceVerified(Config.Project p, Config.LaunchConfig lc, int port) {
+        if (!serviceLive(p, lc, port)) {
+            return false;
+        }
+        Probe.Owner owner = Probe.owner(port);
+        if (owner != null && owner.cmdline() != null && !owner.cmdline().isBlank()) {
+            String cmd = owner.cmdline().toLowerCase(java.util.Locale.ROOT);
+            if (p.repoDir != null && !p.repoDir.isBlank()
+                    && cmd.contains(p.repoDir.toLowerCase(java.util.Locale.ROOT))) {
+                return true;
+            }
+            for (String token : identityTokens(p)) {
+                if (cmd.contains(token)) {
+                    return true;
+                }
+            }
+        }
+        // The ENR runtime embedded in EVO is hosted by the EVO process, whose
+        // command line does not identify ENR. Its JSON health payload does.
+        return p.enrMonitor && Probe.jsonHealth(lc.readiness, port);
+    }
+
+    /** Family identity tokens used to match a process command line. */
+    private static List<String> identityTokens(Config.Project p) {
+        java.util.LinkedHashSet<String> tokens = new java.util.LinkedHashSet<>();
+        String id = p.id == null ? "" : p.id.toLowerCase(java.util.Locale.ROOT);
+        switch (id) {
+            case "evo" -> {
+                tokens.add("evolution");
+                tokens.add("eu.kalafatic.evolution");
+            }
+            case "evo-code", "dcode" -> {
+                tokens.add("dcode");
+                tokens.add("evo-code");
+                tokens.add("eu.kalafatic.dcode");
+            }
+            case "evo-studio", "dstudio" -> {
+                tokens.add("dstudio");
+                tokens.add("evo-studio");
+                tokens.add("eu.kalafatic.dstudio");
+            }
+            case "enr" -> {
+                // Keep these specific: a bare "enr" substring appears in many
+                // unrelated command lines.
+                tokens.add("ai.enr");
+                tokens.add("enr-cli");
+                tokens.add("enr-server");
+            }
+            case "tryst" -> {
+                tokens.add("tryst");
+                tokens.add("eu.kalafatic.tryst");
+            }
+            default -> {
+                if (id.length() >= 3) {
+                    tokens.add(id);
+                }
+            }
+        }
+        if (p.repoDir != null && !p.repoDir.isBlank()) {
+            Path name = Path.of(p.repoDir).getFileName();
+            if (name != null) {
+                String base = name.toString().toLowerCase(java.util.Locale.ROOT);
+                tokens.add(base);
+                String family = base.replaceAll("[-_]?\\d+$", "");
+                if (family.length() >= 3) {
+                    tokens.add(family);
+                }
+            }
+        }
+        return new ArrayList<>(tokens);
+    }
+
+    /** Public helper for startup reconciliation. */
+    public boolean externalLive(Config.Project p, State.ProjectState ps) {
+        return serviceLive(p, ps);
+    }
+
+    private boolean serviceLive(Config.Project p, State.ProjectState ps) {
+        if (p == null || ps == null) {
+            return false;
+        }
+        Config.LaunchConfig lc = p.launch(ps.launchConfig);
+        if (lc == null) {
+            lc = p.defaultLaunch();
+        }
+        if (lc == null) {
+            return false;
+        }
+        return serviceLive(p, lc, livePort(p, lc, ps));
+    }
+
+    /**
+     * Returns the first port that actually serves the readiness contract.
+     * The last-known bound port can be stale (for example after a failed
+     * start), so the config-resolved port is always considered as well.
+     */
+    private int livePort(Config.Project p, Config.LaunchConfig lc, State.ProjectState ps) {
+        int resolved = requestedPort(p, lc, null);
+        java.util.LinkedHashSet<Integer> candidates = new java.util.LinkedHashSet<>();
+        if (ps != null && ps.boundPort > 0) {
+            candidates.add(ps.boundPort);
+        }
+        if (resolved > 0) {
+            candidates.add(resolved);
+        }
+        for (int port : candidates) {
+            if (serviceLive(p, lc, port)) {
+                return port;
+            }
+        }
+        return resolved;
+    }
+
+    /**
+     * Adopts an already-running service as EXTERNAL. UPM never spawns a
+     * duplicate provider and never kills a process it did not start unless
+     * that process provably belongs to the project repository.
+     */
+    private void adoptExternal(Config.Project p, Config.LaunchConfig lc,
+            State.ProjectState ps, int port) {
+        Probe.Owner owner = Probe.owner(port);
+        ps.runtimeState = "EXTERNAL";
+        ps.launchConfig = lc.id;
+        ps.boundPort = port;
+        if (ps.readyAt <= 0) {
+            ps.readyAt = System.currentTimeMillis();
+        }
+        // Never store an external provider's pid in the managed-pid field:
+        // stop()/watch() must not treat it as an owned process it may signal.
+        ps.pid = -1;
+        ps.externalDetail = owner == null
+                ? "service on port " + port
+                : "pid " + owner.pid()
+                        + (owner.cmdline().isBlank() ? "" : ": " + owner.cmdline());
+        long start = owner != null ? processStartMs(owner.pid()) : -1;
+        if (start > 0) {
+            ps.startedAt = start;
+        }
+        ps.lastError = "";
+        state.notify("info", p.id, "Runtime already running externally",
+                ps.externalDetail,
+                "UPM adopted the existing service on port " + port
+                        + " instead of starting a duplicate.");
+    }
+
+    /**
+     * Immediately discovers a live external service for a project that is not
+     * managed by UPM. Returns true when the service was adopted.
+     */
+    public boolean discoverExternal(Config.Project p, State.ProjectState ps) {
+        if (p == null || ps == null) {
+            return false;
+        }
+        if (ps.pid > 0 && isAlive(ps.pid)) {
+            return false;
+        }
+        Config.LaunchConfig lc = p.defaultLaunch();
+        if (lc == null) {
+            return false;
+        }
+        int port = livePort(p, lc, ps);
+        if (!serviceVerified(p, lc, port)) {
+            return false;
+        }
+        adoptExternal(p, lc, ps, port);
+        return true;
     }
 
     private Path workDir(Config.Project p, Config.LaunchConfig lc) {
@@ -373,21 +580,60 @@ public final class Proc {
     }
 
     private Path resolveLauncher(Config.Project p, String launcher) {
-        String l = App.expandHome(expandTemplates(launcher, p, null));
-        Path lp = Path.of(l);
-        if (!lp.isAbsolute()) {
-            lp = Path.of(p.repoDir, l);
+        return launcherPath(app.appDir, p, launcher);
+    }
+
+    /** Resolves a launcher template ({repo}, {app}, {javaNN}) to a real path. */
+    public static Path launcherPath(Path appDir, Config.Project p, String launcher) {
+        String expanded = App.expandHome(expandTemplates(launcher, p, appDir));
+        Path lp = Path.of(expanded);
+        if (!lp.isAbsolute() && p.repoDir != null && !p.repoDir.isBlank()) {
+            lp = Path.of(p.repoDir, expanded);
         }
         return lp;
     }
 
-    private String expandTemplates(String s, Config.Project p, Path launcher) {
+    /**
+     * Whether a launch configuration's entry point exists. A packaged JAR is
+     * a regular file (never executable), while product/custom launchers must
+     * be executable. Bare command names are looked up on PATH.
+     */
+    public static boolean launcherReady(Path appDir, Config.Project p,
+            Config.LaunchConfig lc) {
+        if (lc == null || lc.launcher == null || lc.launcher.isBlank()) {
+            return false;
+        }
+        Path path = launcherPath(appDir, p, lc.launcher);
+        if ("jar".equals(lc.kind)) {
+            return Files.isRegularFile(path);
+        }
+        if (Files.isExecutable(path)) {
+            return true;
+        }
+        if (!lc.launcher.contains("/") && !lc.launcher.contains("\\")) {
+            String pathEnv = System.getenv("PATH");
+            if (pathEnv != null) {
+                for (String dir : pathEnv.split(":")) {
+                    if (!dir.isBlank() && Files.isExecutable(Path.of(dir, lc.launcher))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    static String expandTemplates(String s, Config.Project p, Path appDir) {
         String r = s;
-        r = r.replace("{repo}", p.repoDir);
-        r = r.replace("{app}", app.appDir.toString());
+        r = r.replace("{repo}", p.repoDir == null ? "" : p.repoDir);
+        r = r.replace("{app}", appDir == null ? "" : appDir.toString());
         r = r.replace("{java21}", String.valueOf(Adapters.detectTools().getOrDefault("java21", "java")));
         r = r.replace("{java25}", String.valueOf(Adapters.detectTools().getOrDefault("java25", "java")));
         return r;
+    }
+
+    private String expandTemplates(String s, Config.Project p) {
+        return expandTemplates(s, p, app.appDir);
     }
 
     /** Resolves the java binary used to execute a JAR launch configuration. */
@@ -425,16 +671,16 @@ public final class Proc {
     String enrClasspath(Config.Project p) {
         Path cpFile = runDir(p.id, "run").resolve("enr-classpath.txt");
         try {
-            if (Files.exists(cpFile) && Files.size(cpFile) > 0
-                    && System.currentTimeMillis() - Files.getLastModifiedTime(cpFile).toMillis()
-                    < 6 * 60 * 60 * 1000L) {
+            if (Files.exists(cpFile) && Files.size(cpFile) > 0) {
                 String cached = Files.readString(cpFile).strip();
-                if (!cached.isEmpty()) {
+                if (validClasspath(p, cpFile, cached)) {
                     return cached;
                 }
+                Main.log("INFO", "ENR classpath cache is stale (missing entries or "
+                        + "older than the reactor); regenerating");
             }
             List<String> cmd = new ArrayList<>(List.of("mvn", "-q", "-pl", "enr-cli",
-                    "dependency:build-classpath", "-Dmdep.outputFile=" + cpFile,
+                    "dependency:build-classpath", "-Dmdep.outputFile=" + cpFile.toAbsolutePath(),
                     "-DincludeScope=runtime"));
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.directory(Path.of(p.repoDir).toFile());
@@ -454,6 +700,14 @@ public final class Proc {
                 Main.log("ERROR", "ENR classpath generation failed: " + out);
                 return null;
             }
+            // Mark the cache fresh even when Maven rewrote identical content
+            // without changing the modification time.
+            try {
+                Files.setLastModifiedTime(cpFile,
+                        java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis()));
+            } catch (IOException ignored) {
+                // best effort
+            }
             return Files.readString(cpFile).strip();
         } catch (Exception e) {
             Main.log("ERROR", "ENR classpath generation failed: " + e.getMessage());
@@ -461,7 +715,73 @@ public final class Proc {
         }
     }
 
+    /**
+     * Validates a cached ENR classpath. A cached file is stale when any entry
+     * no longer exists or when the reactor POM is newer than the cache (the
+     * ENR reactor gained a module after the classpath was first generated,
+     * which previously caused NoClassDefFoundError at runtime).
+     */
+    private boolean validClasspath(Config.Project p, Path cpFile, String cached) {
+        if (cached == null || cached.isBlank()) {
+            return false;
+        }
+        for (String entry : cached.split(java.io.File.pathSeparator)) {
+            if (entry.isBlank()) {
+                continue;
+            }
+            Path e = Path.of(entry);
+            if (!Files.exists(e)) {
+                Main.log("WARN", "ENR classpath entry missing: " + entry);
+                return false;
+            }
+        }
+        try {
+            long cacheMs = Files.getLastModifiedTime(cpFile).toMillis();
+            Path pom = Path.of(p.repoDir, "pom.xml");
+            if (Files.exists(pom)
+                    && Files.getLastModifiedTime(pom).toMillis() > cacheMs) {
+                return false;
+            }
+            Path classes = Path.of(p.repoDir, "enr-cli/target/classes");
+            if (Files.exists(classes)
+                    && Files.getLastModifiedTime(classes).toMillis() > cacheMs) {
+                return false;
+            }
+        } catch (IOException ignored) {
+            return false;
+        }
+        return true;
+    }
+
     // ----------------------------------------------------------------- stop
+
+    /**
+     * Signals an externally-owned process. A group signal is only safe when the
+     * process is the group leader; otherwise signal the single pid so shared
+     * session groups are never terminated.
+     */
+    private void killOwned(long pid, long pgid, String signal) {
+        if (pgid > 0 && pgid == pid) {
+            killGroup(pgid, signal);
+        } else {
+            killPid(pid, signal);
+        }
+    }
+
+    private void killPid(long pid, String signal) {
+        if (pid <= 0 || pid == Main.selfPid || pid == ProcessHandle.current().pid()) {
+            return;
+        }
+        try {
+            Process k = new ProcessBuilder("kill", "-" + signal, "--",
+                    String.valueOf(pid)).start();
+            boolean done = k.waitFor(5, TimeUnit.SECONDS);
+            Main.log("INFO", "killPid: " + signal + " to " + pid + " rc="
+                    + (done ? String.valueOf(k.exitValue()) : "TIMEOUT"));
+        } catch (Exception e) {
+            Main.log("WARN", "killPid: " + signal + " to " + pid + " failed: " + e.getMessage());
+        }
+    }
 
     private void killGroup(long pgid, String signal) {
         if (pgid <= 0) {
@@ -493,17 +813,37 @@ public final class Proc {
         if (lcId.isBlank()) {
             lcId = "run";
         }
+        // External providers are never signalled through the managed lifecycle:
+        // UPM did not start them and their pid may be a shared desktop process.
+        if (ps.runtimeState.equals("EXTERNAL")) {
+            return stopExternal(projectId);
+        }
         long[] ids = readPidFile(projectId, lcId);
         long pid = ids[0];
         long pgid = ids[1];
         boolean fromFile = pid > 0;
         if (!fromFile && ps.pid > 0 && isAlive(ps.pid)) {
-            pid = ps.pid;
-            pgid = readPgid(pid);
+            // Never signal a pid without an ownership record. A stale/reused
+            // in-memory pid could belong to an unrelated process group.
+            ps.lastError = "Refusing to stop pid " + ps.pid
+                    + ": no ownership record (pid file missing). Investigate manually.";
+            return ps.lastError;
         }
         if (pid <= 0) {
-            if (ps.runtimeState.equals("STOPPED") || ps.runtimeState.equals("FAILED")) {
+            Config.Project p = Main.currentConfig != null
+                    ? Main.currentConfig.project(projectId) : null;
+            boolean live = serviceLive(p, ps);
+            boolean owned = p != null && !findExternalPids(p).isEmpty();
+            if (ps.runtimeState.equals("EXTERNAL") || live || owned) {
+                // The service is running, but not from a UPM pid file.
+                return stopExternal(projectId);
+            }
+            if (ps.runtimeState.equals("STOPPED") || ps.runtimeState.equals("FAILED")
+                    || ps.runtimeState.equals("UNKNOWN")) {
                 ps.runtimeState = "STOPPED";
+                ps.pid = -1;
+                ps.externalDetail = "";
+                ps.lastError = "";
                 return null;
             }
             return "Project " + projectId + " is not running (no pid file).";
@@ -589,20 +929,38 @@ public final class Proc {
         if (p == null || ps == null) {
             return "Unknown project: " + projectId;
         }
+        Config.LaunchConfig lc = p.launch(ps.launchConfig);
+        if (lc == null) {
+            lc = p.defaultLaunch();
+        }
+        int port = lc != null ? livePort(p, lc, ps) : 0;
         List<long[]> matches = findExternalPids(p);
         if (matches.isEmpty()) {
+            if (lc != null && serviceVerified(p, lc, port)) {
+                Probe.Owner owner = Probe.owner(port);
+                return "The service on port " + port + " is hosted by an external process"
+                        + (owner == null ? "" : " (pid " + owner.pid() + ")")
+                        + " that does not belong to " + projectId + "'s repository. "
+                        + "Stop it from the owning application instead.";
+            }
+            if (lc != null && serviceLive(p, lc, port)) {
+                return "Port " + port + " is occupied by a service that could not be "
+                        + "verified as " + projectId + ". Nothing was stopped.";
+            }
             ps.runtimeState = "STOPPED";
             ps.externalDetail = "";
             ps.startedAt = -1;
+            ps.readyAt = -1;
             ps.lastError = "";
             return null;
         }
         List<Long> pids = new ArrayList<>();
         for (long[] m : matches) {
             pids.add(m[0]);
-            if (m[1] > 0) {
-                killGroup(m[1], "TERM");
-            }
+            // Only signal a whole group when the matched process is its leader;
+            // an external child usually shares the desktop session's group, so
+            // signalling that group would terminate unrelated applications.
+            killOwned(m[0], m[1], "TERM");
         }
         long deadline = System.currentTimeMillis() + 20000;
         boolean allDead = false;
@@ -626,14 +984,16 @@ public final class Proc {
         }
         if (!allDead) {
             for (long[] m : matches) {
-                if (m[1] > 0 && isAlive(m[0])) {
-                    killGroup(m[1], "KILL");
+                if (isAlive(m[0])) {
+                    killOwned(m[0], m[1], "KILL");
                 }
             }
         }
         ps.runtimeState = "STOPPED";
+        ps.pid = -1;
         ps.externalDetail = "";
         ps.startedAt = -1;
+        ps.readyAt = -1;
         ps.lastError = "";
         state.notify("info", projectId, "Stopped external process", "pids " + pids, "");
         return null;
@@ -648,6 +1008,21 @@ public final class Proc {
         }
         if (ps.runtimeState.equals("EXTERNAL")) {
             return watchExternal(projectId, ps);
+        }
+        if (ps.runtimeState.equals("STOPPED") || ps.runtimeState.equals("FAILED")
+                || ps.runtimeState.equals("UNKNOWN")) {
+            // Detect a provider that was started outside UPM after the daemon
+            // came up (for example ENR embedded in EVO). Throttled: readiness is
+            // an HTTP probe, so this must not run on every watchdog tick.
+            long now = System.currentTimeMillis();
+            Long last = lastExternalScan.get(projectId);
+            if (last == null || now - last >= EXTERNAL_SCAN_INTERVAL_MS) {
+                lastExternalScan.put(projectId, now);
+                Config.Project p = Main.currentConfig != null
+                        ? Main.currentConfig.project(projectId) : null;
+                discoverExternal(p, ps);
+            }
+            return null;
         }
         if (!ps.runtimeState.equals("RUNNING") && !ps.runtimeState.equals("READY")
                 && !ps.runtimeState.equals("STARTING")) {
@@ -709,17 +1084,37 @@ public final class Proc {
         return "Project " + projectId + " process " + pid + " exited.";
     }
 
-    /** Tracks pre-existing (non-managed) processes: keeps uptime fresh and
+    /** Tracks pre-existing (non-managed) services: keeps uptime fresh and
      *  transitions to STOPPED once they are gone. */
     private String watchExternal(String projectId, State.ProjectState ps) {
         Config.Project p = Main.currentConfig != null
                 ? Main.currentConfig.project(projectId) : null;
+        Config.LaunchConfig lc = p != null ? p.launch(ps.launchConfig) : null;
+        if (lc == null && p != null) {
+            lc = p.defaultLaunch();
+        }
+        int port = p != null && lc != null ? livePort(p, lc, ps) : ps.boundPort;
+        boolean live = p != null && lc != null && serviceVerified(p, lc, port);
         List<long[]> pids = p != null ? findExternalPids(p) : List.of();
-        if (!pids.isEmpty()) {
-            ps.externalDetail = describePids(pids);
-            long start = earliestExternalStart(pids);
-            if (start > 0) {
-                ps.startedAt = start;
+        if (live || !pids.isEmpty()) {
+            if (live) {
+                ps.boundPort = port;
+                Probe.Owner owner = Probe.owner(port);
+                ps.pid = -1;
+                ps.externalDetail = owner == null
+                        ? "service on port " + port
+                        : "pid " + owner.pid()
+                                + (owner.cmdline().isBlank() ? "" : ": " + owner.cmdline());
+                long start = owner != null ? processStartMs(owner.pid()) : -1;
+                if (start > 0) {
+                    ps.startedAt = start;
+                }
+            } else {
+                ps.externalDetail = describePids(pids);
+                long start = earliestExternalStart(pids);
+                if (start > 0) {
+                    ps.startedAt = start;
+                }
             }
             if (!ps.lastError.isBlank()) {
                 // Stale error from a previous run: the service is live again.
@@ -730,11 +1125,14 @@ public final class Proc {
         if (ps.externalDetail.isBlank() && ps.runtimeState.equals("EXTERNAL")) {
             ps.runtimeState = "STOPPED";
             ps.startedAt = -1;
+            ps.pid = -1;
             return null;
         }
         ps.runtimeState = "STOPPED";
         ps.externalDetail = "";
         ps.startedAt = -1;
+        ps.pid = -1;
+        ps.readyAt = -1;
         ps.lastError = "";
         state.notify("info", projectId, "External process exited",
                 "The external process is no longer running.", "");
@@ -971,6 +1369,12 @@ public final class Proc {
 
     private List<long[]> findExternalPids(Config.Project p) {
         List<long[]> out = new ArrayList<>();
+        if (p == null || p.repoDir == null || p.repoDir.isBlank()) {
+            return out;
+        }
+        Path repo = Path.of(p.repoDir).toAbsolutePath().normalize();
+        String repoPrefix = repo + java.io.File.separator;
+        long self = ProcessHandle.current().pid();
         try (var stream = Files.list(Path.of("/proc"))) {
             for (Path pidDir : (Iterable<Path>) stream::iterator) {
                 String name = pidDir.getFileName().toString();
@@ -978,7 +1382,7 @@ public final class Proc {
                     continue;
                 }
                 long pid = Long.parseLong(name);
-                if (pid == ProcessHandle.current().pid()) {
+                if (pid == self || pid == Main.selfPid) {
                     continue;
                 }
                 try {
@@ -986,12 +1390,47 @@ public final class Proc {
                     if (!Files.exists(cmdline) || !Files.isReadable(cmdline)) {
                         continue;
                     }
-                    String cmd = Files.readString(cmdline).replace('\0', ' ');
-                    if (!cmd.contains(p.repoDir)) {
-                        continue;
-                    }
                     String owner = Files.getOwner(cmdline).getName();
                     if (!owner.equals(System.getProperty("user.name"))) {
+                        continue;
+                    }
+                    String exeName = processExecutable(pidDir);
+                    if (NON_SERVICE_EXECUTABLES.contains(exeName)) {
+                        continue;
+                    }
+                    String exePath = processPath(pidDir, "exe");
+                    String cwdPath = processPath(pidDir, "cwd");
+                    boolean jvm = "java".equals(exeName) || "javaw".equals(exeName);
+                    boolean exeUnderRepo = exePath.startsWith(repoPrefix);
+                    boolean cwdUnderRepo = cwdPath.startsWith(repoPrefix);
+                    // Only a JVM or a binary inside the repository can be the
+                    // product's service. A tool/wrapper that merely mentions
+                    // the path (shell, editor, agent runner) must never match.
+                    if (!jvm && !exeUnderRepo) {
+                        continue;
+                    }
+                    String raw = Files.readString(cmdline);
+                    boolean matches = jvm && cwdUnderRepo;
+                    for (String arg : raw.split("\u0000")) {
+                        if (arg.isBlank()) {
+                            continue;
+                        }
+                        for (String part : arg.split(java.io.File.pathSeparator)) {
+                            String candidate = part.strip();
+                            int eq = candidate.indexOf('=');
+                            if (eq > 0 && candidate.startsWith("-")) {
+                                candidate = candidate.substring(eq + 1);
+                            }
+                            if (candidate.equals(p.repoDir) || candidate.startsWith(repoPrefix)) {
+                                matches = true;
+                                break;
+                            }
+                        }
+                        if (matches) {
+                            break;
+                        }
+                    }
+                    if (!matches) {
                         continue;
                     }
                     out.add(new long[] { pid, readPgid(pid) });
@@ -1003,6 +1442,24 @@ public final class Proc {
             // fall through
         }
         return out;
+    }
+
+    private static String processExecutable(Path pidDir) {
+        String path = processPath(pidDir, "exe");
+        if (path.isBlank()) {
+            return "";
+        }
+        Path name = Path.of(path).getFileName();
+        return name == null ? "" : name.toString();
+    }
+
+    private static String processPath(Path pidDir, String link) {
+        try {
+            return Files.readSymbolicLink(pidDir.resolve(link)).toAbsolutePath()
+                    .normalize().toString();
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     // ------------------------------------------------------------------ logs

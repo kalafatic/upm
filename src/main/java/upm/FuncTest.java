@@ -515,8 +515,8 @@ public final class FuncTest {
             return new StartResult(false, true, null);
         }
         int port = Probe.resolvePort(p, lc, lc.port > 0 ? lc.port : 0);
-        if (port > 0 && lc.readiness != null && Probe.probeReady(p, lc, port)) {
-            // Something already answers on the readiness endpoint (external).
+        if (port > 0 && lc.readiness != null && Proc.serviceVerified(p, lc, port)) {
+            // A verified provider already answers on the readiness endpoint.
             return new StartResult(false, true, null);
         }
         if (lc.requiresDisplay && (System.getenv("DISPLAY") == null
@@ -595,7 +595,8 @@ public final class FuncTest {
         }
         // Verify operational state.
         State.ProjectState ps = state.stateFor(p.id);
-        boolean operational = ps.runtimeState.equals("READY") || ps.runtimeState.equals("RUNNING");
+        boolean operational = ps.runtimeState.equals("READY")
+                || ps.runtimeState.equals("RUNNING") || ps.runtimeState.equals("EXTERNAL");
         int port = Probe.resolvePort(p, lc, lc.port > 0 ? lc.port : 0);
         if (!operational && lc.readiness != null && port > 0) {
             operational = Probe.probeReady(p, lc, port);
@@ -784,7 +785,8 @@ public final class FuncTest {
             return;
         }
         State.ProjectState ps = state.stateFor(run.projectId);
-        boolean operational = ps.runtimeState.equals("READY") || ps.runtimeState.equals("RUNNING");
+        boolean operational = ps.runtimeState.equals("READY")
+                || ps.runtimeState.equals("RUNNING") || ps.runtimeState.equals("EXTERNAL");
         if (operational) {
             start.pass("operational (state " + ps.runtimeState + ", pid " + ps.pid + ")");
         } else {
@@ -923,17 +925,16 @@ public final class FuncTest {
                 "At least one model is routable through ENR.");
         models.start();
         HttpResult tags = httpGet(ollamaTagsUrl(base), 4000);
-        String model = null;
+        String model = discoverModel(base);
+        if (model != null) {
+            models.pass("discovered model: " + model);
+        } else {
+            models.partial("no models listed", "ENR returned no routable models.");
+        }
         if (tags.ok()) {
-            model = firstModel(tags.body);
-            if (model != null) {
-                models.pass("discovered model: " + model);
-            } else {
-                models.partial("no models listed", "ENR returned no routable models.");
-            }
             models.evidence("http-response", "models", tags.body);
         } else {
-            models.partial("model list unreachable", tags.error);
+            models.evidence("http-response", "models", "unreachable: " + tags.error);
         }
         run.diagnostic("model", model == null ? "" : model);
         opAppend(op, models.name + ": " + models.status + "\n");
@@ -948,7 +949,7 @@ public final class FuncTest {
             Map<String, Object> req = new LinkedHashMap<>();
             req.put("model", model);
             req.put("messages", List.of(Map.of("role", "user",
-                    "content", "Reply with exactly the single word: PONG")));
+                    "content", "PONG")));
             req.put("stream", false);
             long t0 = System.currentTimeMillis();
             HttpResult inf = httpPost(chatUrl(base), Json.write(req), 120_000);
@@ -1097,7 +1098,7 @@ public final class FuncTest {
             infer.blocked("no routable model", "Could not discover a routable model.");
         } else {
             ExecResult inf = exec(cliCmd(List.of("infer", model,
-                    "Reply with exactly the single word: PONG", "--max-tokens", "32"), cliCmd),
+                    "PONG", "--max-tokens", "8"), cliCmd),
                     p.repoDir, 120_000);
             String content = stripSummaryMeta(inf.output);
             boolean zeroTokens = inf.output.contains("generated=0")
@@ -1336,8 +1337,8 @@ public final class FuncTest {
             Map<String, Object> req = new LinkedHashMap<>();
             req.put("model", "");
             req.put("messages", List.of(Map.of("role", "user",
-                    "content", "Reply with exactly the single word: PONG")));
-            req.put("prompt", "Reply with exactly the single word: PONG");
+                    "content", "PONG")));
+            req.put("prompt", "PONG");
             HttpResult r = httpPost(base + p, Json.write(req), 120_000);
             if (r.status >= 200 && r.status < 300) {
                 opAppend(op, "  (inference endpoint " + p + " answered HTTP " + r.status + ")\n");
@@ -1366,20 +1367,66 @@ public final class FuncTest {
     }
 
     private static String discoverModel(String base) {
-        HttpResult tags = httpGet(ollamaTagsUrl(base), 4000);
-        if (tags.ok()) {
-            String m = firstModel(tags.body);
-            if (m != null) {
-                return m;
-            }
-        }
-        // Fall back to ENR native model listing.
+        // Prefer a model that ENR already has loaded and ready. The Ollama
+        // compatible catalog can list remote models first (for example a
+        // DeepSeek tag that is not installed locally), which would make a real
+        // inference test fail with "Model not loaded" instead of exercising the
+        // runtime.
         HttpResult models = httpGet(base + "/models", 4000);
         if (models.ok()) {
+            String loaded = firstLoadedModel(models.body);
+            if (loaded != null) {
+                return loaded;
+            }
             String m = firstModel(models.body);
             if (m != null) {
                 return m;
             }
+        }
+        HttpResult tags = httpGet(ollamaTagsUrl(base), 4000);
+        if (tags.ok()) {
+            return firstModel(tags.body);
+        }
+        return null;
+    }
+
+    /**
+     * Native ENR model to exercise: prefer a ready model with the largest
+     * context window. Toy test models may have a max_seq_len of only 4, which
+     * cannot hold even a short prompt and would always report 0 generated
+     * tokens; selecting the widest ready context makes the functional test
+     * exercise real generation.
+     */
+    private static String firstLoadedModel(String body) {
+        try {
+            Map<String, Object> m = Json.obj(Json.parse(body));
+            String best = null;
+            long bestContext = -1;
+            for (Map<String, Object> model : Json.objList(m, "models")) {
+                String state = Json.str(model, "state", "");
+                boolean ready = state.equalsIgnoreCase("ready")
+                        || state.equalsIgnoreCase("loaded")
+                        || state.equalsIgnoreCase("running")
+                        || Json.bool(model, "loaded", false);
+                if (!ready) {
+                    continue;
+                }
+                String name = Json.str(model, "id");
+                if (name == null || name.isBlank()) {
+                    name = Json.str(model, "name");
+                }
+                if (name == null || name.isBlank()) {
+                    continue;
+                }
+                long context = Json.longVal(model, "max_seq_len", 0);
+                if (context > bestContext) {
+                    best = name;
+                    bestContext = context;
+                }
+            }
+            return best;
+        } catch (Exception ignored) {
+            // not JSON
         }
         return null;
     }
@@ -1578,19 +1625,10 @@ public final class FuncTest {
         if (lc == null || lc.launcher == null || lc.launcher.isBlank()) {
             return null;
         }
-        String l = lc.launcher;
-        l = l.replace("{repo}", p.repoDir)
-                .replace("{app}", "");
-        if (l.contains("{java21}") || l.contains("{java25}") || l.contains("{enrCp}")) {
-            // Java-binary launchers are resolved by the CLI helpers, not as files.
-            return null;
-        }
-        l = App.expandHome(l);
-        Path lp = Path.of(l);
-        if (!lp.isAbsolute()) {
-            lp = Path.of(p.repoDir, l);
-        }
-        return lp;
+        // Expand {repo}, {app} and {javaNN} exactly as the runtime launcher does.
+        // Java-binary launchers (ENR) are real files and must not be treated as
+        // "not built" merely because they contain a template.
+        return Proc.launcherPath(App.locateAppDir(), p, lc.launcher);
     }
 
     // -------------------------------------------------------------- redaction

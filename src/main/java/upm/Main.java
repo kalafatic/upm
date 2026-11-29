@@ -216,11 +216,28 @@ public final class Main {
             if (ps == null) {
                 continue;
             }
+            if (ps.runtimeState.equals("EXTERNAL")) {
+                // External services are not validated through pid ownership.
+                // Probe the readiness contract; if the provider is gone, drop
+                // the EXTERNAL state instead of leaving a stale badge.
+                ps.pid = -1;
+                if (!proc.externalLive(p, ps)) {
+                    ps.runtimeState = "STOPPED";
+                    ps.pid = -1;
+                    ps.externalDetail = "";
+                    ps.startedAt = -1;
+                    ps.readyAt = -1;
+                    ps.lastError = "";
+                }
+                continue;
+            }
             if (ps.pid <= 0) {
-                if (!ps.runtimeState.equals("STOPPED") && !ps.runtimeState.equals("FAILED")
-                        && !ps.runtimeState.equals("EXTERNAL")) {
+                if (!ps.runtimeState.equals("STOPPED") && !ps.runtimeState.equals("FAILED")) {
                     ps.runtimeState = "STOPPED";
                 }
+                // Adopt providers that are already running outside UPM (for
+                // example the ENR runtime embedded in EVO).
+                proc.discoverExternal(p, ps);
                 continue;
             }
             String lcId = ps.launchConfig.isBlank() ? "run" : ps.launchConfig;
