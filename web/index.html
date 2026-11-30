@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>UPM</title>
-<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="app.css?v=20261130-ui10">
 </head>
 <body>
 <header id="topbar">
@@ -24,6 +24,7 @@
     <button class="view-btn" data-view="settings">Settings</button>
   </nav>
   <div class="top-actions">
+    <span id="global-action-status" class="action-status hidden"></span>
     <button class="btn" id="btn-launch-all" title="Launch all projects (dependency order)">Launch All</button>
     <button class="btn" id="btn-stop-all" title="Stop all running projects">Stop All</button>
     <button class="btn" id="btn-theme" title="Toggle light/dark theme">Theme</button>
@@ -46,6 +47,12 @@
     </div>
     <div class="panel" id="project-table-panel">
       <div class="panel-title">Projects <span class="muted" id="project-count"></span>
+        <span class="status-legend" title="Status colors are used for every action and row">
+          <span class="status-dot tone-ok"></span>running
+          <span class="status-dot tone-warn"></span>ready/external
+          <span class="status-dot tone-err"></span>error
+          <span class="status-dot tone-muted"></span>stopped
+        </span>
         <span class="spacer"></span>
         <button class="btn btn-sm" id="btn-edit-layout">Edit Layout</button>
         <button class="btn btn-sm" id="btn-refresh">Refresh</button>
@@ -239,6 +246,6 @@
 
 <script src="graph.js"></script>
 <script src="charts.js"></script>
-<script src="app.js"></script>
+<script src="app.js?v=20261130-ui10"></script>
 </body>
 </html>

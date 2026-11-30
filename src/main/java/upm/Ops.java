@@ -880,10 +880,14 @@ public final class Ops {
         if (err == null) {
             State.ProjectState ps = state.stateFor(projectId);
             if (ps.runtimeState.equals("EXTERNAL")) {
+                String ext = ps.externalDetail == null ? "" : ps.externalDetail;
+                if (ext.length() > 300) {
+                    ext = ext.substring(0, 300) + "…";
+                }
                 state.finishOp(op, "SUCCEEDED",
                         "Runtime is already running externally ("
-                                + (lc != null ? lc.name : lcId) + "); UPM adopted it.",
-                        ps.externalDetail);
+                                + (lc != null ? lc.name : lcId) + "); UPM adopted it. " + ext,
+                        null);
             } else {
                 state.finishOp(op, "SUCCEEDED", "Runtime started and reached READY ("
                         + (lc != null ? lc.name : lcId) + ").", null);

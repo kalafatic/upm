@@ -2503,6 +2503,7 @@ public final class Server {
             m.put("lastTest", opResult(lastOp(p.id, "test")));
             m.put("lastUpdate", opResult(lastOp(p.id, "update")));
             m.put("lastFuncTest", opResult(lastOp(p.id, "ftest")));
+            m.put("lastOp", opResult(lastOpAny(p.id)));
         }
         // Per-instance functional test instances + last results.
         Map<String, Object> latest = ftestLatest();
@@ -2849,6 +2850,19 @@ public final class Server {
         }
         m.put("projects", rows);
         return m;
+    }
+
+    /** Most recent completed operation of any type for a project. */
+    private State.Op lastOpAny(String projectId) {
+        synchronized (state.history) {
+            for (int i = state.history.size() - 1; i >= 0; i--) {
+                State.Op op = state.history.get(i);
+                if (op.projectId.equals(projectId)) {
+                    return op;
+                }
+            }
+        }
+        return null;
     }
 
     private State.Op lastOp(String projectId, String type) {

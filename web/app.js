@@ -21,6 +21,8 @@ let state = {
   enr: null,
   dashboard: null,
   settings: {},
+  // Immediate, per-project/per-action feedback (survives snapshots).
+  actionFeedback: {},
 };
 let selectedProject = null;
 let selectedTab = "overview";
@@ -55,6 +57,157 @@ async function startOp(type, project, mode, port, extra) {
   });
 }
 
+const OP_TERMINAL = new Set(["SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"]);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Starts an operation and keeps the UI informed until it reaches a terminal
+ * state. The row/action immediately shows STARTING, then RUNNING/READY or
+ * ERROR with the backend's reason.
+ */
+async function runOpWithFeedback(type, projectId, mode, port, extra, keyOverride) {
+  const key = keyOverride || projectId || "workspace";
+  const label = opLabel(type);
+  const pj = projectId ? project(projectId) : null;
+  const target = pj ? pj.name : (projectId || "workspace");
+  setActionFeedback(key, { type, label, status: "STARTING", busy: true,
+    detail: "Requesting operation…" });
+  renderIfVisible();
+  renderGlobalActionStatus();
+  let r;
+  try {
+    r = await startOp(type, projectId, mode, port, extra);
+  } catch (e) {
+    setActionFeedback(key, { type, label, status: "ERROR", tone: "err", busy: false,
+      detail: e.message });
+    toast("error", target, label + " — ERROR", e.message);
+    renderIfVisible();
+    renderGlobalActionStatus();
+    return null;
+  }
+  const opId = r && r.opId;
+  if (!opId) {
+    const why = (r && r.error) || "The backend did not return an operation id.";
+    setActionFeedback(key, { type, label, status: "ERROR", tone: "err", busy: false, detail: why });
+    toast("error", target, label + " — ERROR", why);
+    renderIfVisible();
+    renderGlobalActionStatus();
+    return null;
+  }
+  setActionFeedback(key, { type, label, status: "STARTING", busy: true, opId,
+    detail: "Operation #" + opId + " started" });
+  renderIfVisible();
+  pollOperation(opId, key, label, type);
+  return opId;
+}
+
+async function pollOperation(opId, key, label, type) {
+  let lastShown = "";
+  // Generous cap (4 hours at 700 ms) so long Tycho builds are still tracked.
+  for (let i = 0; i < 20500; i++) {
+    await sleep(700);
+    let op;
+    try {
+      op = await api("/api/ops/" + opId);
+    } catch (e) {
+      setActionFeedback(key, { type, label, status: "ERROR", tone: "err", busy: false,
+        opId, detail: "Status unavailable: " + e.message });
+      toast("error", key, label + " — ERROR", "Could not read operation status: " + e.message);
+      renderIfVisible();
+      renderGlobalActionStatus();
+      return;
+    }
+    const phase = op.phase || op.task || "";
+    const busy = !OP_TERMINAL.has(op.status);
+    let shown = op.status;
+    let tone = statusTone(op.status);
+    if (op.status === "RUNNING" || op.status === "QUEUED") {
+      shown = opStatusLabel(op);
+      tone = "warn";
+      if (phase && phase !== "Initialization") shown += " · " + phase;
+    }
+    setActionFeedback(key, { type, label, status: shown, tone, busy, opId,
+      detail: op.summary || op.error || phase });
+    if (shown !== lastShown) {
+      lastShown = shown;
+      renderIfVisible();
+      renderGlobalActionStatus();
+    }
+    if (OP_TERMINAL.has(op.status)) {
+      await finishAction(op, key, label, type);
+      return;
+    }
+  }
+  setActionFeedback(key, { type, label, status: "ERROR", tone: "err", busy: false,
+    opId, detail: "Timed out waiting for the operation status." });
+  toast("warning", key, label + " — TIMEOUT", "The operation is still running; open Operations for the log.");
+  renderIfVisible();
+  renderGlobalActionStatus();
+}
+
+async function finishAction(op, key, label, type) {
+  // Refresh runtime state first so RUN results can report pid/port/external.
+  await refreshState();
+  const p = project(key);
+  let status = op.status;
+  let tone = statusTone(op.status);
+  let detail = op.error || op.summary || "";
+  let level = op.status === "SUCCEEDED" ? "success"
+    : op.status === "FAILED" ? "error" : "warning";
+  if ((type === "run" || type === "restart") && op.status === "SUCCEEDED" && p) {
+    if (p.runtimeState === "READY" || p.runtimeState === "RUNNING") {
+      status = "RUNNING";
+      tone = "ok";
+      level = "success";
+      detail = "pid " + p.pid + (p.boundPort > 0 ? ", port " + p.boundPort : "");
+    } else if (p.runtimeState === "EXTERNAL") {
+      status = "READY (external)";
+      tone = "warn";
+      level = "warning";
+      detail = shortText(p.externalDetail || op.summary || "Existing provider adopted.", 280);
+    } else {
+      status = p.runtimeState || status;
+      tone = statusTone(status);
+      detail = shortText(p.lastError || op.summary || op.error || "", 280);
+      level = tone === "err" ? "error" : "warning";
+    }
+  } else if (type === "stop" && op.status === "SUCCEEDED") {
+    status = "STOPPED";
+    tone = "muted";
+    level = "success";
+    detail = "Process stopped.";
+  } else if (op.status === "SUCCEEDED") {
+    status = opStatusLabel(op);
+    tone = "ok";
+    level = "success";
+    detail = shortText(op.summary || "Completed.", 280);
+  } else if (op.status === "FAILED") {
+    status = opStatusLabel(op);
+    tone = "err";
+    level = "error";
+    detail = shortText(op.error || op.summary || "Operation failed.", 280);
+  } else {
+    status = op.status;
+    tone = "warn";
+    level = "warning";
+    detail = shortText(op.summary || op.error || "Cancelled.", 280);
+  }
+  setActionFeedback(key, { type, label, status, tone, busy: false,
+    opId: op.id, detail });
+  const target = p ? p.name : (key === "workspace" ? "workspace" : key);
+  toast(level, target, label + " — " + status, detail);
+  renderIfVisible();
+  renderGlobalActionStatus();
+}
+
+function renderGlobalActionStatus() {
+  const el = document.querySelector("#global-action-status");
+  if (!el) return;
+  const fb = state.actionFeedback["workspace"];
+  el.innerHTML = fb ? actionFeedbackHtml(fb) : "";
+  el.classList.toggle("hidden", !fb);
+}
+
 function fmtDuration(ms) {
   if (ms == null || ms <= 0) return "—";
   const s = Math.floor(ms / 1000);
@@ -80,6 +233,8 @@ function opStatusLabel(op) {
     return TEST_TYPES.has(t) ? "TESTING" : (BUILD_TYPES.has(t) ? "BUILDING" : s);
   }
   if (s === "SUCCEEDED") {
+    if (t === "stop") return "STOPPED";
+    if (t === "run" || t === "restart") return "RUNNING";
     return TEST_TYPES.has(t) ? "TESTS OK" : (BUILD_TYPES.has(t) ? "BUILD OK" : "OK");
   }
   if (s === "FAILED") {
@@ -101,6 +256,78 @@ function runtimeStatusLabel(s) {
 }
 function runtimeBadge(s) {
   return '<span class="badge st-' + (s || "UNKNOWN") + '">' + esc(runtimeStatusLabel(s)) + "</span>";
+}
+
+// General status rule used everywhere: green = running/healthy/success,
+// orange = ready/external/transitional, red = error/failure, gray = inactive.
+function statusTone(s) {
+  const v = String(s == null ? "UNKNOWN" : s).trim().toUpperCase();
+  if (["RUNNING", "READY", "HEALTHY", "SUCCEEDED", "PASS", "OK", "ACTIVE",
+    "DETECTED", "USER_CONFIRMED", "VERIFIED_STATIC", "VERIFIED_RUNTIME",
+    "SUCCESS"].includes(v)) return "ok";
+  if (["EXTERNAL", "STARTING", "STOPPING", "QUEUED", "PARTIAL", "BLOCKED",
+    "WARNING", "WARN", "INFERRED", "PROPOSED", "BUILT"].includes(v)) return "warn";
+  if (["FAILED", "FAIL", "ERROR", "OCCUPIED", "UNHEALTHY"].includes(v)) return "err";
+  if (v === "INFO") return "info";
+  return "muted";
+}
+function toneDot(tone) {
+  return '<span class="status-dot tone-' + (tone || "muted") + '"></span>';
+}
+function statusDot(s) { return toneDot(statusTone(s)); }
+function actionFeedbackFor(key) { return key ? state.actionFeedback[key] : null; }
+function setActionFeedback(key, fb) {
+  if (!key) return;
+  state.actionFeedback[key] = Object.assign({ at: Date.now() }, fb);
+}
+function isActionBusy(fb) { return !!(fb && fb.busy); }
+function actionFeedbackHtml(fb) {
+  if (!fb) return "";
+  const tone = fb.tone || statusTone(fb.status);
+  return '<span class="action-status tone-' + tone + '">' + toneDot(tone) +
+    '<span class="a-label">' + esc(fb.label || "ACTION") + " · " + esc(fb.status || "") + "</span>" +
+    (fb.detail ? '<span class="a-detail" title="' + esc(fb.detail) + '">' + esc(fb.detail) + "</span>" : "") +
+    "</span>";
+}
+function actionFeedbackCompact(fb) {
+  if (!fb) return "";
+  const tone = fb.tone || statusTone(fb.status);
+  const title = fb.detail ? ' title="' + esc(fb.detail) + '"' : "";
+  return '<span class="badge tone-' + tone + '"' + title + ">" + esc(fb.status || "") + "</span>";
+}
+function shortText(s, max) {
+  const v = String(s == null ? "" : s);
+  return v.length > max ? v.slice(0, Math.max(0, max - 1)) + "…" : v;
+}
+function actionFeedbackCell(fb) {
+  if (!fb) return "";
+  const tone = fb.tone || statusTone(fb.status);
+  const detail = fb.detail ? shortText(fb.detail, 90) : "";
+  return '<span class="action-status tone-' + tone + '">' + toneDot(tone) +
+    '<span class="a-label">' + esc(fb.label || "ACTION") + " · " + esc(fb.status || "") + "</span>" +
+    (detail ? '<span class="a-detail" title="' + esc(fb.detail) + '">' + esc(detail) + "</span>" : "") +
+    "</span>";
+}
+function opResultCell(op, p) {
+  if (!op) return '<span class="muted">—</span>';
+  let label = opStatusLabel(op);
+  let tone = statusTone(op.status);
+  if (op.type === "stop" && op.status === "SUCCEEDED") {
+    label = "STOPPED";
+    tone = "muted";
+  } else if (p && (op.type === "run" || op.type === "restart") && op.status === "SUCCEEDED"
+      && p.runtimeState === "EXTERNAL") {
+    label = "READY (external)";
+    tone = "warn";
+  }
+  const raw = op.status === "FAILED" || op.status === "CANCELLED"
+    ? (op.error || op.summary || op.phase || "")
+    : (op.summary || op.error || op.phase || "");
+  const detail = shortText(raw, 90);
+  return '<span class="action-status tone-' + tone + '">' + toneDot(tone) +
+    '<span class="a-label">' + esc(opLabel(op.type)) + " · " + esc(label) + "</span>" +
+    (detail ? '<span class="a-detail" title="' + esc(detail) + '">' + esc(detail) + "</span>" : "") +
+    "</span>";
 }
 function mb(bytes) { return bytes == null || bytes < 0 ? "—" : (bytes / 1048576).toFixed(1) + " MB"; }
 function esc(s) {
@@ -218,6 +445,7 @@ function renderAll() {
   renderOperations();
   renderSettings();
   renderNotifs();
+  renderGlobalActionStatus();
 }
 
 // ------------------------------------------------------------------ dashboard
@@ -251,7 +479,9 @@ function renderProjectTable() {
     "<th>Tests</th><th>Runtime</th><th>Last operation</th><th>Warnings</th><th></th></tr></thead>";
   const tb = el("tbody");
   for (const p of state.projects) {
-    const tr = el("tr", "clickable");
+    const fb = actionFeedbackFor(p.id);
+    const tone = fb ? (fb.tone || statusTone(fb.status)) : statusTone(p.runtimeState);
+    const tr = el("tr", "clickable tone-" + tone);
     const g = p.git || {};
     const gitCell = !g.isRepo ? '<span class="muted">—</span>'
       : '<span class="mono">' + esc(g.branch || "?") + "</span>" +
@@ -265,8 +495,9 @@ function renderProjectTable() {
       : lastTest.status === "SUCCEEDED" ? '<span class="ok-text">passed</span>'
         : '<span class="err-text">failed</span>';
     const cur = p.currentOp;
-    const lastOpCell = cur ? '<span class="muted">' + esc(cur.type) + ": " + esc(cur.phase) + "</span>"
-      : '<span class="muted">—</span>';
+    const lastOpCell = fb ? actionFeedbackCell(fb)
+      : (cur ? '<span class="muted">' + esc(cur.type) + ": " + esc(cur.phase) + "</span>"
+        : (p.lastOp ? opResultCell(p.lastOp, p) : '<span class="muted">—</span>'));
     const warnings = (p.warnings || []).concat(
       !p.lastError || p.lastError === "" ? [] : ["runtime: " + p.lastError.slice(0, 60)]);
     tr.innerHTML =
@@ -276,7 +507,7 @@ function renderProjectTable() {
       "<td>" + gitCell + "</td>" +
       "<td>" + buildCell + "</td>" +
       "<td>" + testCell + "</td>" +
-      "<td>" + runtimeBadge(p.runtimeState) +
+      "<td>" + statusDot(p.runtimeState) + " " + runtimeBadge(p.runtimeState) +
         (p.pid > 0 ? ' <span class="mono muted">pid ' + p.pid + "</span>" : "") + "</td>" +
       "<td>" + lastOpCell + "</td>" +
       "<td>" + (warnings.length ? '<span class="warn-text" title="' + esc(warnings.join("\n")) + '">⚠ ' + warnings.length + "</span>" : '<span class="muted">—</span>') + "</td>" +
@@ -336,7 +567,8 @@ function projectStatusWidget() {
     const row = el("div");
     row.style.cursor = "pointer";
     row.dataset.openProject = p.id;
-    row.innerHTML = "<b>" + esc(p.name) + "</b> " + runtimeBadge(p.runtimeState) +
+    row.innerHTML = statusDot(p.runtimeState) + " <b>" + esc(p.name) + "</b> " +
+      runtimeBadge(p.runtimeState) +
       (p.pid > 0 ? ' <span class="mono muted">' + p.pid + "</span>" : "");
     list.appendChild(row);
   }
@@ -408,8 +640,11 @@ function runtimeStatusWidget() {
   t.innerHTML = "<thead><tr><th>Project</th><th>State</th><th>Launch</th><th>Uptime</th></tr></thead>";
   const tb = el("tbody");
   for (const p of state.projects) {
-    const tr = el("tr");
-    tr.innerHTML = "<td><b>" + esc(p.name) + "</b></td><td>" + runtimeBadge(p.runtimeState) + "</td>" +
+    const fb = actionFeedbackFor(p.id);
+    const tone = fb ? (fb.tone || statusTone(fb.status)) : statusTone(p.runtimeState);
+    const tr = el("tr", "tone-" + tone);
+    tr.innerHTML = "<td>" + statusDot(p.runtimeState) + " <b>" + esc(p.name) + "</b></td>" +
+      "<td>" + runtimeBadge(p.runtimeState) + "</td>" +
       "<td class='mono'>" + esc(p.launchConfig || "—") + "</td><td>" + fmtDuration(p.uptimeMs) + "</td>";
     tb.appendChild(tr);
   }
@@ -518,7 +753,8 @@ function activeOpsWidget() {
   for (const op of state.ops.active) {
     const row = el("div", "op-item");
     const known = op.progressKnown && op.totalModules > 0;
-    row.innerHTML = "<div class='row1'><b>" + esc(op.project || "workspace") + "</b>" +
+    row.innerHTML = "<div class='row1'>" + statusDot(op.status) + " <b>" +
+      esc(op.project || "workspace") + "</b>" +
       '<span class="muted">' + esc(op.type) + "</span>" + opBadge(op) +
       '<span class="muted mono">' + fmtDuration(Date.now() - op.startMs) + "</span>" +
       '<span class="spacer"></span>' +
@@ -546,8 +782,8 @@ function recentOpsWidget() {
     const row = el("div");
     row.style.cursor = "pointer";
     row.dataset.openOp = op.id;
-    row.innerHTML = "<b>" + esc(op.project || "workspace") + "</b> " + esc(op.type) + " — " +
-      opBadge(op) + ' <span class="muted">' +
+    row.innerHTML = statusDot(op.status) + " <b>" + esc(op.project || "workspace") + "</b> " +
+      esc(op.type) + " — " + opBadge(op) + ' <span class="muted">' +
       fmtDuration(op.endMs - op.startMs) + "</span>";
     list.appendChild(row);
   }
@@ -839,9 +1075,12 @@ function renderProjects() {
     list.appendChild(el("div", "empty", "No projects. Click “Add Project”."));
   }
   for (const p of state.projects) {
-    const row = el("div", "pl-item" + (selectedProject === p.id ? " active" : ""));
-    row.innerHTML = "<div class='pl-name'>" + esc(p.name) + "</div>" +
-      "<div class='pl-sub'>" + esc(p.id) + " · " + esc(p.type) + " · " + runtimeBadge(p.runtimeState) + "</div>";
+    const fb = actionFeedbackFor(p.id);
+    const tone = fb ? (fb.tone || statusTone(fb.status)) : statusTone(p.runtimeState);
+    const row = el("div", "pl-item tone-" + tone + (selectedProject === p.id ? " active" : ""));
+    row.innerHTML = "<div class='pl-name'>" + toneDot(tone) + " " + esc(p.name) + "</div>" +
+      "<div class='pl-sub'>" + esc(p.id) + " · " + esc(p.type) + " · " +
+      runtimeBadge(p.runtimeState) + (fb ? " " + actionFeedbackCompact(fb) : "") + "</div>";
     row.onclick = () => { selectedProject = p.id; selectedTab = "overview"; renderProjects(); };
     list.appendChild(row);
   }
@@ -885,20 +1124,20 @@ function renderProjects() {
 
 function projectActions(p) {
   const d = el("div", "row");
+  const busy = isActionBusy(actionFeedbackFor(p.id));
   const build = el("button", "btn", "Build");
-  build.onclick = () => startOp("build", p.id).then(() => toast("info", p.id, "Build started"))
-    .catch((e) => toast("error", p.id, e.message));
+  build.disabled = busy;
+  build.onclick = () => runOpWithFeedback("build", p.id);
   const test = el("button", "btn", "Test");
-  test.onclick = () => startOp("test", p.id).then(() => toast("info", p.id, "Tests started"))
-    .catch((e) => toast("error", p.id, e.message));
+  test.disabled = busy;
+  test.onclick = () => runOpWithFeedback("test", p.id);
   const hasExport = (p.operations || []).includes("exportProduct");
   let exportBtn = null;
   if (hasExport) {
     exportBtn = el("button", "btn", "Export product");
     exportBtn.title = "Export the executable Eclipse product (target/products)";
-    exportBtn.onclick = () => startOp("exportProduct", p.id)
-      .then((r) => toast("info", p.id, "Export Product started (op #" + r.opId + ")"))
-      .catch((e) => toast("error", p.id, e.message));
+    exportBtn.disabled = busy;
+    exportBtn.onclick = () => runOpWithFeedback("exportProduct", p.id);
   }
   const edit = el("button", "btn", "Edit");
   edit.onclick = () => openEditProject(p.id);
@@ -916,19 +1155,15 @@ function buildContextMenu(anchor, p) {
   const items = [];
   if (p.operations && p.operations.length) {
     for (const op of p.operations) {
-      items.push([opLabel(op), () => startOp(op, p.id).then(() => toast("info", p.id, opLabel(op) + " started"))
-        .catch((e) => toast("error", p.id, e.message))]);
+      items.push([opLabel(op), () => runOpWithFeedback(op, p.id)]);
     }
   }
-  items.push(["Git fetch", () => startOp("gitFetch", p.id).then(() => toast("info", p.id, "git fetch started"))
-    .catch((e) => toast("error", p.id, e.message))]);
+  items.push(["Git fetch", () => runOpWithFeedback("gitFetch", p.id)]);
   const modules = (p.structure && p.structure.modules) || [];
   if (modules.length) {
     items.push(["Build module…", () => {
       const m = window.prompt("Module to build (with dependencies):", modules[0]);
-      if (m) startOp("buildModule", p.id, null, null, { module: m.trim() })
-        .then(() => toast("info", p.id, "Module build started"))
-        .catch((e) => toast("error", p.id, e.message));
+      if (m) runOpWithFeedback("buildModule", p.id, null, null, { module: m.trim() });
     }]);
   }
   items.push(["Unregister project…", () => openUnregister(p)]);
@@ -954,10 +1189,15 @@ function buildContextMenu(anchor, p) {
 }
 
 function opLabel(k) {
-  return { build: "Build", cleanBuild: "Clean Build", update: "Resolve Dependencies",
-    test: "Test", package: "Package", verify: "Verify", install: "Install",
+  return { run: "Run", stop: "Stop", restart: "Restart",
+    launchAll: "Launch All", stopAll: "Stop All", restartAll: "Restart All",
+    profileLaunch: "Profile Launch", profileStop: "Profile Stop",
+    build: "Build", cleanBuild: "Clean Build", update: "Resolve Dependencies",
+    test: "Test", ftest: "Functional Test",
+    package: "Package", verify: "Verify", install: "Install",
     validate: "Validate", buildModule: "Build Module…", checkUpdates: "Check Updates",
-    updateAll: "Update All",
+    updateAll: "Update All", gitFetch: "Git Fetch", gitPull: "Git Pull",
+    gitPush: "Git Push", gitCommit: "Git Commit",
     buildProduct: "Build Product", validateProduct: "Validate Product",
     buildFeatures: "Build Features", buildPlugins: "Build Plugins",
     exportProduct: "Export Product", exportLinux: "Export Linux",
@@ -970,6 +1210,12 @@ function opLabel(k) {
 function renderOverviewTab(p, body) {
   body.innerHTML = "";
   body.appendChild(projectActions(p));
+  const fb = actionFeedbackFor(p.id);
+  if (fb) {
+    const strip = el("div", "row");
+    strip.innerHTML = actionFeedbackHtml(fb);
+    body.appendChild(strip);
+  }
   const kv = el("div", "kv");
   for (const [k, v] of [
     ["ID", p.id], ["Type", p.type + " (" + p.detectionConfidence + ")"],
@@ -981,7 +1227,16 @@ function renderOverviewTab(p, body) {
     ["Last error", p.lastError || "—"],
   ]) {
     kv.appendChild(el("div", "k", k));
-    kv.appendChild(el("div", "v", v));
+    const vv = el("div", "v");
+    if (k === "Runtime state") {
+      vv.innerHTML = statusDot(p.runtimeState) + " " + runtimeBadge(p.runtimeState) +
+        (p.pid > 0 ? ' <span class="mono muted">pid ' + p.pid + "</span>" : "");
+    } else if (k === "Last error" && p.lastError) {
+      vv.innerHTML = '<span class="err-text">' + esc(p.lastError) + "</span>";
+    } else {
+      vv.textContent = v;
+    }
+    kv.appendChild(vv);
   }
   body.appendChild(kv);
   if ((p.warnings || []).length) {
@@ -993,10 +1248,16 @@ function renderOverviewTab(p, body) {
   t.innerHTML = "<thead><tr><th>Name</th><th>Kind</th><th>Ready</th><th></th></tr></thead>";
   const tb = el("tbody");
   for (const lc of p.launchConfigs || []) {
-    const tr = el("tr");
+    const lcfb = actionFeedbackFor(p.id + "|" + lc.id) || fb;
+    const lcTone = lcfb ? (lcfb.tone || statusTone(lcfb.status))
+      : (lc.launcherExists ? "warn" : "err");
+    const tr = el("tr", "tone-" + lcTone);
+    const built = lc.launcherExists
+      ? '<span class="badge st-BUILT">ready / built</span>'
+      : '<span class="badge st-ERROR">not built</span>';
     tr.innerHTML = "<td><b>" + esc(lc.name) + "</b>" + (lc.default ? " <span class='tag'>default</span>" : "") + "</td>" +
       "<td class='mono'>" + esc(lc.kind) + "</td>" +
-      "<td>" + (lc.launcherExists ? '<span class="ok-text">built</span>' : '<span class="warn-text">not built</span>') + "</td>" +
+      "<td>" + built + (lcfb ? " " + actionFeedbackCompact(lcfb) : "") + "</td>" +
       '<td><button class="btn btn-sm" data-act="run-lc" data-p="' + p.id + '" data-lc="' + lc.id + '">Run</button> ' +
       '<button class="btn btn-sm" data-act="ftest-lc" data-p="' + p.id + '" data-lc="' + lc.id + '">Test</button>' +
       (lc.kind === "eclipse-product" ? ' <button class="btn btn-sm" data-act="export" data-p="' + p.id + '">Export</button>' : '') + '</td>';
@@ -1072,9 +1333,7 @@ function renderGitTab(p, body) {
     ["Check Updates", "checkUpdates"], ["Update All…", "updateAll"]]) {
     const b = el("button", "btn", label);
     b.onclick = () => {
-      const run = (extra) => startOp(type, p.id, null, null, extra)
-        .then(() => toast("info", p.id, "git " + label + " started"))
-        .catch((e) => toast("error", p.id, e.message));
+      const run = (extra) => runOpWithFeedback(type, p.id, null, null, extra);
       if (type === "gitPush") {
         confirmDialog("Push " + p.id,
           "Push commits to the remote? This is externally visible and requires your confirmation.",
@@ -1209,13 +1468,19 @@ function renderLaunchTab(p, body) {
   t.innerHTML = "<thead><tr><th>Name</th><th>Kind</th><th>Port</th><th>Status</th><th></th></tr></thead>";
   const tb = el("tbody");
   for (const lc of p.launchConfigs || []) {
-    const tr = el("tr");
+    const lcfb = actionFeedbackFor(p.id + "|" + lc.id) || actionFeedbackFor(p.id);
+    const lcTone = lcfb ? (lcfb.tone || statusTone(lcfb.status))
+      : (lc.launcherExists ? "warn" : "err");
+    const tr = el("tr", "tone-" + lcTone);
     const portInfo = lc.port ? '<span class="mono">' + lc.port + "</span>"
       : (lc.readiness && lc.readiness.port ? '<span class="mono">' + lc.readiness.port + "</span>" : "—");
+    const built = lc.launcherExists
+      ? '<span class="badge st-BUILT">ready / built</span>'
+      : '<span class="badge st-ERROR">not built</span>';
     tr.innerHTML = "<td><b>" + esc(lc.name) + "</b>" + (lc.default ? " <span class='tag'>default</span>" : "") + "</td>" +
       "<td class='mono'>" + esc(lc.kind) + "</td>" +
       "<td>" + portInfo + "</td>" +
-      "<td>" + (lc.launcherExists ? '<span class="ok-text">ready</span>' : '<span class="warn-text">not built</span>') + "</td>" +
+      "<td>" + built + (lcfb ? " " + actionFeedbackCompact(lcfb) : "") + "</td>" +
       '<td><button class="btn btn-sm" data-act="run-lc" data-p="' + p.id + '" data-lc="' + lc.id + '">Run</button> ' +
       '<button class="btn btn-sm" data-act="ftest-lc" data-p="' + p.id + '" data-lc="' + lc.id + '">Test</button> ' +
       (lc.kind === "eclipse-product" ? '<button class="btn btn-sm" data-act="export" data-p="' + p.id + '">Export</button> ' : '') +
@@ -1230,9 +1495,9 @@ function renderLaunchTab(p, body) {
   if (p.runtimeState !== "STOPPED" && p.runtimeState !== "FAILED") {
     const row2 = el("div", "row");
     const stop = el("button", "btn btn-danger", "Stop");
-    stop.onclick = () => startOp("stop", p.id).then(() => toast("info", p.id, "Stop requested"));
+    stop.onclick = () => runOpWithFeedback("stop", p.id);
     const restart = el("button", "btn", "Restart");
-    restart.onclick = () => startOp("restart", p.id).then(() => toast("info", p.id, "Restart requested"));
+    restart.onclick = () => runOpWithFeedback("restart", p.id, p.launchConfig || null);
     row2.append(stop, restart);
     body.appendChild(row2);
   }
@@ -1291,23 +1556,41 @@ function ftestBadge(status) {
 }
 
 async function runFTest(projectId, launchConfigId, mode) {
+  const key = projectId + "|ftest";
+  const p = project(projectId);
+  const target = p ? p.name : projectId;
+  setActionFeedback(key, { type: "ftest", label: "Functional Test", status: "STARTING",
+    busy: true, detail: "Requesting run…" });
+  renderIfVisible();
+  toast("info", target, "Functional Test — STARTING", "Waiting for the backend result…");
   try {
     const r = await api("/api/ftests", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ project: projectId, launchConfig: launchConfigId, mode: mode || "web" }),
     });
-    toast("info", projectId, "Functional test started (run #" + r.opId + ")");
+    setActionFeedback(key, { type: "ftest", label: "Functional Test", status: "STARTING",
+      busy: true, opId: r.opId, detail: "Run #" + r.opId });
+    pollOperation(r.opId, key, "Functional Test", "ftest");
     refreshState();
     return r.opId;
   } catch (e) {
-    toast("error", projectId, e.message);
+    setActionFeedback(key, { type: "ftest", label: "Functional Test", status: "ERROR",
+      tone: "err", busy: false, detail: e.message });
+    toast("error", target, "Functional Test — ERROR", e.message);
+    renderIfVisible();
     return null;
   }
 }
 
 function renderFTestTab(p, body) {
   body.innerHTML = "";
+  const ftfb = actionFeedbackFor(p.id + "|ftest");
+  if (ftfb) {
+    const strip = el("div", "row");
+    strip.innerHTML = actionFeedbackHtml(ftfb);
+    body.appendChild(strip);
+  }
   const row = el("div", "row");
   const runAll = el("button", "btn btn-primary", "Run all tests");
   runAll.onclick = async () => {
@@ -1783,13 +2066,8 @@ function openCommitDialog(p) {
       toast("error", "Commit", "Message required");
       return;
     }
-    try {
-      const r = await startOp("gitCommit", p.id, null, null, { message: msg.value.trim() });
-      toast("info", p.id, "Commit started (op #" + r.opId + ")");
-      closeModal();
-    } catch (e) {
-      toast("error", "Commit failed", e.message);
-    }
+    closeModal();
+    runOpWithFeedback("gitCommit", p.id, null, null, { message: msg.value.trim() });
   };
 }
 
@@ -1971,13 +2249,9 @@ async function renderWorkspaces() {
       "<div class='plist muted'>" + esc((pr.projects || []).map((pid) => pid).join(" → ")) + "</div>";
     const row = el("div", "row");
     const launch = el("button", "btn btn-sm btn-primary", "Launch");
-    launch.onclick = () => startOp("profileLaunch", "", pr.id).then((r) =>
-      toast("info", pr.name, "Profile launch started (op #" + r.opId + ")"))
-      .catch((e) => toast("error", pr.name, e.message));
+    launch.onclick = () => runOpWithFeedback("profileLaunch", "", pr.id, null, null, "workspace");
     const stop = el("button", "btn btn-sm btn-danger", "Stop");
-    stop.onclick = () => startOp("profileStop", "", pr.id).then((r) =>
-      toast("info", pr.name, "Profile stop started"))
-      .catch((e) => toast("error", pr.name, e.message));
+    stop.onclick = () => runOpWithFeedback("profileStop", "", pr.id, null, null, "workspace");
     const edit = el("button", "btn btn-sm", "Edit");
     edit.onclick = () => openEditProfile(pr);
     const del = el("button", "btn btn-sm", "Delete");
@@ -2349,9 +2623,10 @@ function renderOperations() {
 }
 
 function opItem(op) {
-  const row = el("div", "op-item");
+  const row = el("div", "op-item tone-" + (op.tone || statusTone(op.status)));
   const known = op.progressKnown && op.totalModules > 0;
-  row.innerHTML = "<div class='row1'><b>" + esc(op.project || "workspace") + "</b> — " +
+  row.innerHTML = "<div class='row1'>" + statusDot(op.status) + " <b>" +
+    esc(op.project || "workspace") + "</b> — " +
     esc(op.type) + (op.mode ? "/" + esc(op.mode) : "") + " " + opBadge(op) +
     ' <span class="muted">' + fmtDuration(op.endMs > 0 ? op.endMs - op.startMs : Date.now() - op.startMs) + "</span></div>" +
     "<div class='row2'>" + esc(op.phase) +
@@ -2672,17 +2947,21 @@ document.addEventListener("upm-navigate-project", (e) => {
 });
 
 document.addEventListener("click", (e) => {
-  const openProject = e.target.closest("[data-open-project]");
-  if (openProject) {
-    selectedProject = openProject.dataset.openProject;
-    selectedTab = "overview";
-    switchView("projects");
-    return;
-  }
-  const openOp = e.target.closest("[data-open-op]");
-  if (openOp) {
-    openOpDetail(Number(openOp.dataset.openOp));
-    return;
+  // Row navigation must not swallow clicks on action buttons inside the row.
+  const clickedControl = e.target.closest("button, a, input, select, textarea");
+  if (!clickedControl) {
+    const openProject = e.target.closest("[data-open-project]");
+    if (openProject) {
+      selectedProject = openProject.dataset.openProject;
+      selectedTab = "overview";
+      switchView("projects");
+      return;
+    }
+    const openOp = e.target.closest("[data-open-op]");
+    if (openOp) {
+      openOpDetail(Number(openOp.dataset.openOp));
+      return;
+    }
   }
   const cancelOp = e.target.closest("[data-cancel-op]");
   if (cancelOp) {
@@ -2715,8 +2994,8 @@ document.addEventListener("click", (e) => {
     const p = act.dataset.p;
     const a = act.dataset.act;
     const lc = act.dataset.lc;
-    if (a === "build") startOp("build", p).then(() => toast("info", p, "Build started")).catch((er) => toast("error", p, er.message));
-    else if (a === "stop") startOp("stop", p).then(() => toast("info", p, "Stop requested")).catch((er) => toast("error", p, er.message));
+    if (a === "build") runOpWithFeedback("build", p);
+    else if (a === "stop") runOpWithFeedback("stop", p);
     else if (a === "run") {
       const pj = project(p);
       const def = pj && pj.launchConfigs && pj.launchConfigs.find((l) => l.default);
@@ -2725,14 +3004,11 @@ document.addEventListener("click", (e) => {
         toast("error", p, "No launch configuration defined");
         return;
       }
-      startOp("run", p, lcId).then((r) => toast("info", p, "Run started (op #" + r.opId + ")"))
-        .catch((er) => toast("error", p, er.message));
+      runOpWithFeedback("run", p, lcId);
     } else if (a === "run-lc") {
-      startOp("run", p, lc).then((r) => toast("info", p, "Run " + lc + " started (op #" + r.opId + ")"))
-        .catch((er) => toast("error", p, er.message));
+      runOpWithFeedback("run", p, lc, null, null, p + "|" + lc);
     } else if (a === "export") {
-      startOp("exportProduct", p).then((r) => toast("info", p, "Export Product started (op #" + r.opId + ")"))
-        .catch((er) => toast("error", p, er.message));
+      runOpWithFeedback("exportProduct", p);
     } else if (a === "ftest") {
       openFTestChooser(p);
     } else if (a === "ftest-lc") {
@@ -2758,12 +3034,10 @@ document.querySelectorAll(".view-btn").forEach((b) => {
 });
 
 $("#btn-refresh").onclick = () => refreshState();
-$("#btn-launch-all").onclick = () => startOp("launchAll", "workspace").then((r) =>
-  toast("info", "Launch All", "Started (op #" + r.opId + ")")).catch((e) => toast("error", "Launch All", e.message));
+$("#btn-launch-all").onclick = () => runOpWithFeedback("launchAll", "workspace", null, null, null, "workspace");
 $("#btn-stop-all").onclick = () => confirmDialog("Stop All",
   "Stop every running project in this workspace?", () =>
-  startOp("stopAll", "workspace").then((r) => toast("info", "Stop All", "Started (op #" + r.opId + ")"))
-    .catch((e) => toast("error", "Stop All", e.message)));
+  runOpWithFeedback("stopAll", "workspace", null, null, null, "workspace"));
 $("#btn-theme").onclick = () => {
   const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
   document.documentElement.dataset.theme = next;

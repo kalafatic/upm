@@ -24,6 +24,33 @@ class UpmServerLifecycleTest {
         }
     }
 
+    /**
+     * Reserves a contiguous range of ports in one pass. Asking for only one
+     * free port and then binding base+1..base+3 is racy: an ephemeral socket
+     * may already own one of the neighbours.
+     */
+    static List<ServerSocket> occupyContiguous(int count) throws Exception {
+        for (int attempt = 0; attempt < 200; attempt++) {
+            int base = freePort();
+            List<ServerSocket> out = new ArrayList<>();
+            try {
+                for (int i = 0; i < count; i++) {
+                    out.add(new ServerSocket(base + i));
+                }
+                return out;
+            } catch (Exception e) {
+                for (ServerSocket s : out) {
+                    try {
+                        s.close();
+                    } catch (Exception ignored) {
+                        // best effort
+                    }
+                }
+            }
+        }
+        throw new IllegalStateException("Could not reserve " + count + " contiguous ports");
+    }
+
     static String get(String url) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setConnectTimeout(3000);
@@ -123,12 +150,9 @@ class UpmServerLifecycleTest {
     // T11 / T13 — occupied range fails explicitly, then recovers after release.
     @Test
     void startup_failure_when_range_occupied_then_recovers() throws Exception {
-        int base = freePort();
-        List<ServerSocket> holders = new ArrayList<>();
-        // Occupy base..base+2 (the whole fallback range of 3).
-        for (int i = 0; i <= 3; i++) {
-            holders.add(new ServerSocket(base + i));
-        }
+        // Reserve the whole fallback range (base..base+3) atomically.
+        List<ServerSocket> holders = occupyContiguous(4);
+        int base = holders.get(0).getLocalPort();
         try (Harness h = Harness.create(base, 3)) {
             boolean threw = false;
             try {
