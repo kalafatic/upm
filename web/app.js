@@ -204,8 +204,89 @@ function renderGlobalActionStatus() {
   const el = document.querySelector("#global-action-status");
   if (!el) return;
   const fb = state.actionFeedback["workspace"];
-  el.innerHTML = fb ? actionFeedbackHtml(fb) : "";
-  el.classList.toggle("hidden", !fb);
+  if (!fb) {
+    el.innerHTML = "";
+    el.classList.add("hidden");
+    return;
+  }
+  const tone = fb.tone || statusTone(fb.status);
+  // Keep the topbar compact; the toast and project rows carry the detail.
+  el.innerHTML = '<span class="action-status tone-' + tone + '">' + toneDot(tone) +
+    '<span class="a-label">' + esc(fb.label || "ACTION") + " · " +
+    esc(fb.status || "") + "</span></span>";
+  el.classList.remove("hidden");
+}
+
+/**
+ * Explicitly re-checks a project (or all projects) for a running process and
+ * a matching HTTP server. Unlike the lightweight periodic probe, this scans
+ * Eclipse/debug processes and their listening ports, so apps started on
+ * non-default ports are found.
+ */
+async function checkRunning(projectId) {
+  const key = projectId || "workspace";
+  const label = "Check running";
+  const pj = projectId ? project(projectId) : null;
+  const target = pj ? pj.name : "workspace";
+  setActionFeedback(key, { type: "checkRunning", label, status: "CHECKING",
+    tone: "warn", busy: true, detail: "Scanning processes and HTTP endpoints…" });
+  renderIfVisible();
+  renderGlobalActionStatus();
+  try {
+    const url = projectId
+      ? "/api/projects/" + encodeURIComponent(projectId) + "/check-running"
+      : "/api/running/refresh";
+    const r = await api(url, { method: "POST" });
+    await refreshState();
+    const results = projectId ? [r] : (r.results || []);
+    const summary = summarizeRunningCheck(results);
+    setActionFeedback(key, { type: "checkRunning", label, status: summary.status,
+      tone: summary.tone, busy: false, detail: summary.detail });
+    toast(summary.level, target, label + " — " + summary.status, summary.detail);
+  } catch (e) {
+    setActionFeedback(key, { type: "checkRunning", label, status: "ERROR",
+      tone: "err", busy: false, detail: e.message });
+    toast("error", target, label + " — ERROR", e.message);
+  }
+  renderIfVisible();
+  renderGlobalActionStatus();
+}
+
+function summarizeRunningCheck(results) {
+  if (!results.length) {
+    return { status: "NO DATA", tone: "muted", level: "warning",
+      detail: "No project results returned." };
+  }
+  let running = 0;
+  let stopped = 0;
+  let errors = 0;
+  const lines = [];
+  for (const r of results) {
+    const st = String(r.state || "UNKNOWN").toUpperCase();
+    if (st === "EXTERNAL" || st === "READY" || st === "RUNNING") {
+      running++;
+    } else if (st === "STOPPED") {
+      stopped++;
+    } else {
+      errors++;
+    }
+    let line = (r.project || "?") + ": " + st;
+    if (r.http) {
+      line += " — " + r.http;
+    } else if (r.pid > 0) {
+      line += " — pid " + r.pid + " (no matching HTTP endpoint)";
+    }
+    if (r.error) {
+      line += " — " + r.error;
+    }
+    lines.push(line);
+  }
+  const tone = errors ? "err" : (stopped ? "warn" : "ok");
+  const level = errors ? "error" : (stopped ? "warning" : "success");
+  const status = results.length === 1
+    ? String(results[0].state || "UNKNOWN")
+    : (running + "/" + results.length + " running");
+  return { status, tone, level, detail: lines.slice(0, 6).join("\n") };
 }
 
 function fmtDuration(ms) {
@@ -1139,12 +1220,15 @@ function projectActions(p) {
     exportBtn.disabled = busy;
     exportBtn.onclick = () => runOpWithFeedback("exportProduct", p.id);
   }
+  const check = el("button", "btn", "Check running");
+  check.disabled = busy;
+  check.onclick = () => checkRunning(p.id);
   const edit = el("button", "btn", "Edit");
   edit.onclick = () => openEditProject(p.id);
   const dup = el("button", "btn", "Duplicate");
   dup.onclick = () => openDuplicateProject(p.id);
   const more = el("button", "btn", "More ▾");
-  d.append(...[build, test, exportBtn, edit, dup, more].filter(Boolean));
+  d.append(...[build, test, exportBtn, check, edit, dup, more].filter(Boolean));
   const menu = buildContextMenu(more, p);
   return d;
 }
@@ -1248,7 +1332,9 @@ function renderOverviewTab(p, body) {
   t.innerHTML = "<thead><tr><th>Name</th><th>Kind</th><th>Ready</th><th></th></tr></thead>";
   const tb = el("tbody");
   for (const lc of p.launchConfigs || []) {
-    const lcfb = actionFeedbackFor(p.id + "|" + lc.id) || fb;
+    // Only config-specific feedback belongs on a launch-config row; the
+    // project-level feedback is shown once in the overview strip.
+    const lcfb = actionFeedbackFor(p.id + "|" + lc.id);
     const lcTone = lcfb ? (lcfb.tone || statusTone(lcfb.status))
       : (lc.launcherExists ? "warn" : "err");
     const tr = el("tr", "tone-" + lcTone);
@@ -1468,7 +1554,7 @@ function renderLaunchTab(p, body) {
   t.innerHTML = "<thead><tr><th>Name</th><th>Kind</th><th>Port</th><th>Status</th><th></th></tr></thead>";
   const tb = el("tbody");
   for (const lc of p.launchConfigs || []) {
-    const lcfb = actionFeedbackFor(p.id + "|" + lc.id) || actionFeedbackFor(p.id);
+    const lcfb = actionFeedbackFor(p.id + "|" + lc.id);
     const lcTone = lcfb ? (lcfb.tone || statusTone(lcfb.status))
       : (lc.launcherExists ? "warn" : "err");
     const tr = el("tr", "tone-" + lcTone);
@@ -3034,6 +3120,7 @@ document.querySelectorAll(".view-btn").forEach((b) => {
 });
 
 $("#btn-refresh").onclick = () => refreshState();
+$("#btn-check-running").onclick = () => checkRunning(null);
 $("#btn-launch-all").onclick = () => runOpWithFeedback("launchAll", "workspace", null, null, null, "workspace");
 $("#btn-stop-all").onclick = () => confirmDialog("Stop All",
   "Stop every running project in this workspace?", () =>

@@ -230,7 +230,9 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
 .action-status.tone-ok .a-detail,
 .action-status.tone-warn .a-detail,
 .action-status.tone-err .a-detail { color: inherit; opacity: .86; }
-#global-action-status { min-height: 24px; max-width: 520px; }
+#global-action-status {
+  min-height: 24px; max-width: 340px; overflow: hidden; white-space: nowrap;
+}
 /* Keep the dashboard table from expanding when an action carries a long
    diagnostic (for example the external process command line). */
 #project-table .action-status { max-width: 360px; }

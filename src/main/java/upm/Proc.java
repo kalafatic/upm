@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -559,6 +560,374 @@ public final class Proc {
         return true;
     }
 
+    // ------------------------------------------------------- running check
+
+    /** A product process discovered from /proc, with its listening ports. */
+    public static final class ProcessInfo {
+        public final long pid;
+        public final String cmdline;
+        public final String cwd;
+        public final Set<Integer> ports;
+        public final long startMs;
+
+        ProcessInfo(long pid, String cmdline, String cwd, Set<Integer> ports, long startMs) {
+            this.pid = pid;
+            this.cmdline = cmdline;
+            this.cwd = cwd;
+            this.ports = ports;
+            this.startMs = startMs;
+        }
+
+        public Map<String, Object> toJson() {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("pid", pid);
+            m.put("cmdline", cmdline);
+            m.put("cwd", cwd);
+            m.put("ports", new ArrayList<>(ports));
+            m.put("startMs", startMs);
+            return m;
+        }
+    }
+
+    private static final class ServiceMatch {
+        final int port;
+        final String path;
+        final String evidence;
+
+        ServiceMatch(int port, String path, String evidence) {
+            this.port = port;
+            this.path = path;
+            this.evidence = evidence;
+        }
+    }
+
+    /**
+     * Re-checks whether a product is already running outside UPM, including
+     * instances started from the Eclipse debugger on non-default ports. It
+     * identifies the product process, reads its listening TCP ports, and
+     * verifies the product's HTTP identity before adopting it.
+     */
+    public synchronized Map<String, Object> checkRunning(Config.Project p) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("project", p.id);
+        State.ProjectState ps = state.stateFor(p.id);
+        Config.LaunchConfig lc = p.launch(ps.launchConfig);
+        if (lc == null) {
+            lc = p.defaultLaunch();
+        }
+        List<ProcessInfo> procs = findProjectProcesses(p);
+        Set<Integer> candidates = candidatePorts(p, lc, procs);
+        ServiceMatch match = identifyService(p, lc, candidates);
+        boolean managed = ps.pid > 0 && isAlive(ps.pid)
+                && (lc == null || verifyOwnership(p.id, lc.id, ps.pid));
+        ProcessInfo primary = procs.isEmpty() ? null : procs.get(0);
+
+        result.put("managed", managed);
+        result.put("processes", procs.stream().map(ProcessInfo::toJson).toList());
+        result.put("pid", managed ? ps.pid : (primary == null ? -1 : primary.pid));
+        result.put("checkedPorts", new ArrayList<>(candidates));
+
+        if (managed) {
+            if (match != null) {
+                ps.boundPort = match.port;
+                // An identity-verified HTTP endpoint means the managed process
+                // has reached READY, even if the previous probe was too early.
+                ps.runtimeState = "READY";
+                ps.readyAt = ps.readyAt > 0 ? ps.readyAt : System.currentTimeMillis();
+                ps.lastError = "";
+                result.put("port", match.port);
+                result.put("http", "http://127.0.0.1:" + match.port + match.path);
+                result.put("evidence", match.evidence);
+            }
+            result.put("state", ps.runtimeState);
+            result.put("detail", "Managed by UPM (pid " + ps.pid + ").");
+            return result;
+        }
+
+        if (match != null) {
+            ps.runtimeState = "EXTERNAL";
+            ps.pid = -1; // external providers are never treated as managed pids
+            ps.boundPort = match.port;
+            ps.readyAt = System.currentTimeMillis();
+            if (lc != null) {
+                ps.launchConfig = lc.id;
+            }
+            ps.externalDetail = primary == null
+                    ? "service on port " + match.port
+                    : "pid " + primary.pid + ": " + truncate(primary.cmdline, 300);
+            if (primary != null && primary.startMs > 0) {
+                ps.startedAt = primary.startMs;
+            }
+            ps.lastError = "";
+            result.put("state", "EXTERNAL");
+            result.put("port", match.port);
+            result.put("http", "http://127.0.0.1:" + match.port + match.path);
+            result.put("evidence", match.evidence);
+            result.put("detail", ps.externalDetail);
+            return result;
+        }
+
+        if (primary != null) {
+            ps.runtimeState = "RUNNING";
+            ps.pid = -1;
+            ps.boundPort = 0;
+            if (primary.startMs > 0) {
+                ps.startedAt = primary.startMs;
+            }
+            ps.externalDetail = "pid " + primary.pid + ": " + truncate(primary.cmdline, 300);
+            ps.lastError = "Process is running (pid " + primary.pid
+                    + ") but no matching main HTTP server was found. Checked ports: "
+                    + joinPorts(candidates) + ".";
+            result.put("state", "RUNNING");
+            result.put("error", ps.lastError);
+            result.put("detail", ps.externalDetail);
+            return result;
+        }
+
+        ps.runtimeState = "STOPPED";
+        ps.pid = -1;
+        ps.boundPort = 0;
+        ps.startedAt = -1;
+        ps.readyAt = -1;
+        ps.externalDetail = "";
+        ps.lastError = "No running process or matching HTTP endpoint was found. Checked ports: "
+                + joinPorts(candidates) + ".";
+        result.put("state", "STOPPED");
+        result.put("error", ps.lastError);
+        return result;
+    }
+
+    /** Re-checks every project in the current workspace. */
+    public synchronized List<Map<String, Object>> checkAllRunning() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        Config cfg = Main.currentConfig;
+        if (cfg == null) {
+            return out;
+        }
+        for (Config.Project p : cfg.projects) {
+            out.add(checkRunning(p));
+        }
+        return out;
+    }
+
+    private static List<String> processIdentityTokens(Config.Project p) {
+        String id = p.id == null ? "" : p.id.toLowerCase(java.util.Locale.ROOT);
+        List<String> tokens = new ArrayList<>();
+        switch (id) {
+            case "evo" -> tokens.add("eu.kalafatic.evolution");
+            case "evo-code", "dcode" -> tokens.add("eu.kalafatic.dcode");
+            case "evo-studio", "dstudio" -> tokens.add("eu.kalafatic.dstudio");
+            case "tryst" -> tokens.add("eu.kalafatic.tryst");
+            case "enr" -> {
+                tokens.add("ai.enr");
+                tokens.add("enr-cli");
+                tokens.add("enr-server");
+            }
+            default -> {
+                if (id.length() >= 4) {
+                    tokens.add(id);
+                }
+            }
+        }
+        return tokens;
+    }
+
+    private List<ProcessInfo> findProjectProcesses(Config.Project p) {
+        List<ProcessInfo> out = new ArrayList<>();
+        if (p == null || p.repoDir == null || p.repoDir.isBlank()) {
+            return out;
+        }
+        Path repo = Path.of(p.repoDir).toAbsolutePath().normalize();
+        String repoPrefix = repo + java.io.File.separator;
+        List<String> tokens = processIdentityTokens(p);
+        long self = ProcessHandle.current().pid();
+        try (var stream = Files.list(Path.of("/proc"))) {
+            for (Path pidDir : (Iterable<Path>) stream::iterator) {
+                String name = pidDir.getFileName().toString();
+                if (!name.matches("\\d+")) {
+                    continue;
+                }
+                long pid = Long.parseLong(name);
+                if (pid == self || pid == Main.selfPid) {
+                    continue;
+                }
+                try {
+                    Path cmdline = pidDir.resolve("cmdline");
+                    if (!Files.exists(cmdline) || !Files.isReadable(cmdline)) {
+                        continue;
+                    }
+                    String owner = Files.getOwner(cmdline).getName();
+                    if (!owner.equals(System.getProperty("user.name"))) {
+                        continue;
+                    }
+                    String exeName = processExecutable(pidDir);
+                    if (NON_SERVICE_EXECUTABLES.contains(exeName)) {
+                        continue;
+                    }
+                    String raw = Files.readString(cmdline);
+                    String cmd = raw.replace('\0', ' ').strip();
+                    String lower = cmd.toLowerCase(java.util.Locale.ROOT);
+                    boolean matches = false;
+                    for (String token : tokens) {
+                        if (lower.contains(token)) {
+                            matches = true;
+                            break;
+                        }
+                    }
+                    if (!matches) {
+                        for (String arg : raw.split("\u0000")) {
+                            for (String part : arg.split(java.io.File.pathSeparator)) {
+                                String candidate = part.strip();
+                                int eq = candidate.indexOf('=');
+                                if (eq > 0 && candidate.startsWith("-")) {
+                                    candidate = candidate.substring(eq + 1);
+                                }
+                                if (candidate.equals(p.repoDir) || candidate.startsWith(repoPrefix)) {
+                                    matches = true;
+                                    break;
+                                }
+                            }
+                            if (matches) {
+                                break;
+                            }
+                        }
+                    }
+                    if (!matches) {
+                        continue;
+                    }
+                    Set<Integer> ports = Probe.listeningPortsForPid(pid);
+                    out.add(new ProcessInfo(pid, cmd, processPath(pidDir, "cwd"), ports,
+                            processStartMs(pid)));
+                } catch (IOException ignored) {
+                    // skip
+                }
+            }
+        } catch (IOException ignored) {
+            // fall through
+        }
+        out.sort((a, b) -> {
+            int byPorts = Integer.compare(b.ports.size(), a.ports.size());
+            return byPorts != 0 ? byPorts : Long.compare(a.pid, b.pid);
+        });
+        return out;
+    }
+
+    private Set<Integer> candidatePorts(Config.Project p, Config.LaunchConfig lc,
+            List<ProcessInfo> procs) {
+        LinkedHashSet<Integer> ports = new LinkedHashSet<>();
+        if (lc != null) {
+            int configured = requestedPort(p, lc, null);
+            if (configured > 0) {
+                ports.add(configured);
+            }
+        }
+        // Also consider every configured launch configuration: a stored RCP
+        // config has no HTTP port, but the project's headless server does.
+        for (Config.LaunchConfig other : p.launchConfigs) {
+            if (other == null || other == lc) {
+                continue;
+            }
+            int port = requestedPort(p, other, null);
+            if (port > 0) {
+                ports.add(port);
+            }
+        }
+        for (ProcessInfo pi : procs) {
+            ports.addAll(pi.ports);
+        }
+        String family = FuncTest.classify(p);
+        int lo = -1;
+        int hi = -1;
+        switch (family) {
+            case "evo" -> { lo = 28000; hi = 28699; }
+            case "enr" -> { lo = 28700; hi = 28899; }
+            case "tryst" -> { lo = 38000; hi = 38999; }
+            case "evocode" -> { lo = 48000; hi = 48999; }
+            case "evostudio" -> { lo = 58000; hi = 58999; }
+            default -> { /* configured port only */ }
+        }
+        if (lo > 0) {
+            for (int port : Ports.listeningPorts()) {
+                if (port >= lo && port <= hi && ports.size() < 40) {
+                    ports.add(port);
+                }
+            }
+        }
+        return ports;
+    }
+
+    private ServiceMatch identifyService(Config.Project p, Config.LaunchConfig lc,
+            Set<Integer> ports) {
+        String family = FuncTest.classify(p);
+        for (int port : ports) {
+            if (port <= 0) {
+                continue;
+            }
+            switch (family) {
+                case "evo" -> {
+                    String identity = Probe.httpHeader(port,
+                            List.of("/", "/api/status", "/health"),
+                            "X-EVO-Application", 800);
+                    if (identity != null
+                            && identity.toLowerCase(java.util.Locale.ROOT).contains("evolution")) {
+                        return new ServiceMatch(port, "/",
+                                "X-EVO-Application: " + identity);
+                    }
+                }
+                case "enr" -> {
+                    if (Probe.enrHealth(port, 800)) {
+                        return new ServiceMatch(port, "/enr/v1/health", "ENR JSON health");
+                    }
+                }
+                case "tryst" -> {
+                    if (Probe.bodyContains(port, "/api/status", 800,
+                            "\"server\":\"TRYST\"")) {
+                        return new ServiceMatch(port, "/api/status",
+                                "TRYST server/status payload");
+                    }
+                }
+                case "evocode" -> {
+                    if (Probe.bodyContains(port, "/health", 800,
+                            "\"application\":\"DCODE\"")) {
+                        return new ServiceMatch(port, "/health", "DCODE health payload");
+                    }
+                }
+                case "evostudio" -> {
+                    if (Probe.bodyContains(port, "/api/status", 800,
+                            "\"application\":\"DSTUDIO\"")) {
+                        return new ServiceMatch(port, "/api/status",
+                                "DSTUDIO status payload");
+                    }
+                }
+                default -> {
+                    if (lc != null && Probe.probeReady(p, lc, port)) {
+                        return new ServiceMatch(port, lc.readiness == null ? "/" : lc.readiness.path,
+                                "configured readiness contract");
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String truncate(String s, int max) {
+        String v = s == null ? "" : s;
+        return v.length() > max ? v.substring(0, max) + "…" : v;
+    }
+
+    private static String joinPorts(Set<Integer> ports) {
+        List<Integer> list = new ArrayList<>(ports);
+        list.sort(Integer::compareTo);
+        StringBuilder sb = new StringBuilder();
+        for (int port : list) {
+            if (sb.length() > 0) {
+                sb.append(", ");
+            }
+            sb.append(port);
+        }
+        return sb.length() == 0 ? "(none)" : sb.toString();
+    }
+
     private Path workDir(Config.Project p, Config.LaunchConfig lc) {
         if (lc.workDir == null || lc.workDir.equals("repo")) {
             return Path.of(p.repoDir);
@@ -834,7 +1203,8 @@ public final class Proc {
                     ? Main.currentConfig.project(projectId) : null;
             boolean live = serviceLive(p, ps);
             boolean owned = p != null && !findExternalPids(p).isEmpty();
-            if (ps.runtimeState.equals("EXTERNAL") || live || owned) {
+            boolean identityProcess = p != null && !findProjectProcesses(p).isEmpty();
+            if (ps.runtimeState.equals("EXTERNAL") || live || owned || identityProcess) {
                 // The service is running, but not from a UPM pid file.
                 return stopExternal(projectId);
             }
@@ -936,6 +1306,13 @@ public final class Proc {
         int port = lc != null ? livePort(p, lc, ps) : 0;
         List<long[]> matches = findExternalPids(p);
         if (matches.isEmpty()) {
+            List<ProcessInfo> identity = findProjectProcesses(p);
+            if (!identity.isEmpty()) {
+                ProcessInfo pi = identity.get(0);
+                return "A " + projectId + " process is running externally (pid " + pi.pid
+                        + ") but UPM has no ownership record for it. "
+                        + "Stop it from Eclipse or its own launcher.";
+            }
             if (lc != null && serviceVerified(p, lc, port)) {
                 Probe.Owner owner = Probe.owner(port);
                 return "The service on port " + port + " is hosted by an external process"
@@ -1030,6 +1407,26 @@ public final class Proc {
         }
         long pid = ps.pid;
         if (pid <= 0) {
+            // Externally detected process without a managed pid (for example
+            // EVO started from the Eclipse debugger): keep the RUNNING badge
+            // honest when that process disappears.
+            if (ps.runtimeState.equals("RUNNING")) {
+                long now = System.currentTimeMillis();
+                Long last = lastExternalScan.get(projectId);
+                if (last == null || now - last >= EXTERNAL_SCAN_INTERVAL_MS) {
+                    lastExternalScan.put(projectId, now);
+                    Config.Project p = Main.currentConfig != null
+                            ? Main.currentConfig.project(projectId) : null;
+                    if (p != null && findProjectProcesses(p).isEmpty()) {
+                        ps.runtimeState = "STOPPED";
+                        ps.pid = -1;
+                        ps.startedAt = -1;
+                        ps.readyAt = -1;
+                        ps.externalDetail = "";
+                        ps.lastError = "Process is no longer running.";
+                    }
+                }
+            }
             return null;
         }
         if (isAlive(pid)) {

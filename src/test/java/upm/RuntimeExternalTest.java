@@ -46,7 +46,7 @@ class RuntimeExternalTest {
     }
 
     static Config.Project project(Path repo, Config.LaunchConfig lc) {
-        return new Config.Project("ENR", "ENR", "", repo.toString(), "", "maven",
+        return new Config.Project("ENR-TEST", "ENR Test", "", repo.toString(), "", "maven",
                 "DETECTED", "test", List.of(), new LinkedHashMap<>(), List.of(),
                 List.of(), List.of(), List.of(), "http://127.0.0.1:28780/api/v1", true,
                 List.of(), new LinkedHashMap<>(), List.of(), false, List.of(lc));
@@ -118,29 +118,29 @@ class RuntimeExternalTest {
             State state = new State(app);
             Proc proc = new Proc(app, state);
 
-            String err = proc.start(cfg.project("ENR"), lc, null, null);
-            State.ProjectState ps = state.stateFor("ENR");
+            String err = proc.start(cfg.project("ENR-TEST"), lc, null, null);
+            State.ProjectState ps = state.stateFor("ENR-TEST");
             assertEquals(null, err, String.valueOf(err));
             assertEquals("EXTERNAL", ps.runtimeState);
             assertEquals(port, ps.boundPort);
             assertNotNull(ps.externalDetail);
             assertEquals(-1, ps.pid,
                     "an external provider's pid must never be recorded as managed");
-            assertFalse(Files.exists(proc.pidFile("ENR", "run")),
+            assertFalse(Files.exists(proc.pidFile("ENR-TEST", "run")),
                     "UPM must not create ownership for a process it did not start");
 
             // The provider belongs to the test JVM, not to the ENR repository:
             // stopping it must be refused, never signalled. This includes the
             // generic stop path (it previously risked killing the provider's
             // process group).
-            String stopErr = proc.stopExternal("ENR");
+            String stopErr = proc.stopExternal("ENR-TEST");
             assertNotNull(stopErr);
             assertTrue(stopErr.contains("does not belong"), stopErr);
-            String managedStopErr = proc.stop("ENR", null);
+            String managedStopErr = proc.stop("ENR-TEST", null);
             assertNotNull(managedStopErr);
             assertTrue(Probe.tcpOpen("127.0.0.1", port, 500),
                     "a provider not owned by the project must not be killed");
-            assertNotEquals("STOPPED", state.stateFor("ENR").runtimeState);
+            assertNotEquals("STOPPED", state.stateFor("ENR-TEST").runtimeState);
         } finally {
             Main.currentConfig = prev;
             server.stop(0);
@@ -159,7 +159,7 @@ class RuntimeExternalTest {
         Config prev = Main.currentConfig;
         Process shell = null;
         try {
-            Config.Project p = new Config.Project("ENR", "ENR", "", repo.toString(), "",
+            Config.Project p = new Config.Project("ENR-TEST", "ENR Test", "", repo.toString(), "",
                     "maven", "DETECTED", "test", List.of(), new LinkedHashMap<>(),
                     List.of(), List.of(), List.of(), List.of(), "", false, List.of(),
                     new LinkedHashMap<>(), List.of(), false, List.of());
@@ -167,14 +167,14 @@ class RuntimeExternalTest {
             cfg.projects.add(p);
             Main.currentConfig = cfg;
             State state = new State(app);
-            state.stateFor("ENR");
+            state.stateFor("ENR-TEST");
             Proc proc = new Proc(app, state);
             // The repo path is an argument of a shell command, not a service
             // path. stopExternal must not signal this process.
             shell = new ProcessBuilder("bash", "-c", "sleep 30", repo.toString()).start();
             long pid = shell.pid();
             assertTrue(Proc.isAlive(pid));
-            String err = proc.stopExternal("ENR");
+            String err = proc.stopExternal("ENR-TEST");
             assertEquals(null, err, String.valueOf(err));
             assertTrue(Proc.isAlive(pid),
                     "a shell that merely mentions the repo path must not be signalled");

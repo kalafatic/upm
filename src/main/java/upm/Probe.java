@@ -9,9 +9,12 @@ import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Readiness probing and port conflict detection. All port resolution is
@@ -371,6 +374,133 @@ public final class Probe {
                 conn.disconnect();
             }
         }
+    }
+
+    /** HTTP GET against a loopback port. */
+    public static String httpGet(int port, String path, int timeoutMs) {
+        return httpGet("http://127.0.0.1:" + port + path, timeoutMs);
+    }
+
+    /**
+     * Returns an HTTP response header for the first responding path. Non-2xx
+     * responses are valid: EVO attaches its identity header to every response,
+     * including 404s.
+     */
+    public static String httpHeader(int port, List<String> paths, String header, int timeoutMs) {
+        for (String path : paths) {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(
+                        "http://127.0.0.1:" + port + path).openConnection();
+                conn.setConnectTimeout(timeoutMs);
+                conn.setReadTimeout(timeoutMs);
+                conn.setRequestMethod("GET");
+                conn.getResponseCode();
+                String value = conn.getHeaderField(header);
+                if (value != null && !value.isBlank()) {
+                    return value;
+                }
+            } catch (IOException ignored) {
+                // try next path
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        }
+        return null;
+    }
+
+    /** True when a response body contains all/none markers (whitespace-insensitive). */
+    public static boolean bodyContains(int port, String path, int timeoutMs, String... markers) {
+        String body = httpGet(port, path, timeoutMs);
+        if (body == null) {
+            return false;
+        }
+        String normalized = body.replaceAll("\\s+", "");
+        for (String marker : markers) {
+            if (!normalized.contains(marker.replaceAll("\\s+", ""))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** ENR family health identity (embedded 1.x or standalone 2.x). */
+    public static boolean enrHealth(int port, int timeoutMs) {
+        for (String path : List.of("/enr/v1/health", "/api/v1/health", "/health")) {
+            String body = httpGet(port, path, timeoutMs);
+            if (body == null) {
+                continue;
+            }
+            String normalized = body.replaceAll("\\s+", "");
+            if (!normalized.startsWith("{")) {
+                continue;
+            }
+            if (normalized.contains("\"application\":\"ENR\"")
+                    || normalized.contains("\"status\":\"UP\"")
+                    || normalized.contains("\"status\":\"healthy\"")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Listening TCP ports owned by a process (best effort, /proc based). */
+    public static Set<Integer> listeningPortsForPid(long pid) {
+        Set<Integer> ports = new LinkedHashSet<>();
+        if (pid <= 0) {
+            return ports;
+        }
+        Path pidDir = Path.of("/proc", String.valueOf(pid));
+        Set<String> inodes = new LinkedHashSet<>();
+        try (var fds = Files.list(pidDir.resolve("fd"))) {
+            for (Path fd : (Iterable<Path>) fds::iterator) {
+                try {
+                    String target = Files.readSymbolicLink(fd).toString();
+                    if (target.startsWith("socket:[")) {
+                        inodes.add(target.substring("socket:[".length(), target.length() - 1));
+                    }
+                } catch (IOException ignored) {
+                    // fd gone
+                }
+            }
+        } catch (IOException ignored) {
+            return ports;
+        }
+        if (inodes.isEmpty()) {
+            return ports;
+        }
+        Map<String, Integer> portByInode = new HashMap<>();
+        for (String file : List.of("/proc/net/tcp", "/proc/net/tcp6")) {
+            try {
+                for (String line : Files.readAllLines(Path.of(file))) {
+                    String[] f = line.trim().split("\\s+");
+                    if (f.length < 10 || !"0A".equals(f[3])) {
+                        continue;
+                    }
+                    String local = f[1];
+                    int idx = local.lastIndexOf(':');
+                    if (idx < 0) {
+                        continue;
+                    }
+                    try {
+                        portByInode.put(f[9], Integer.parseInt(local.substring(idx + 1), 16));
+                    } catch (NumberFormatException ignored) {
+                        // skip
+                    }
+                }
+            } catch (IOException ignored) {
+                // skip
+            }
+        }
+        for (String inode : inodes) {
+            Integer port = portByInode.get(inode);
+            if (port != null) {
+                ports.add(port);
+            }
+        }
+        return ports;
     }
 
     /** Lists java processes of the current user. */

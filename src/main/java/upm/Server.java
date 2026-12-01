@@ -388,6 +388,8 @@ public final class Server {
                 backupsRoute(ex, method, "");
             } else if (path.startsWith("/api/backups/")) {
                 backupsRoute(ex, method, path.substring("/api/backups/".length()));
+            } else if ("/api/running/refresh".equals(path)) {
+                runningRefreshRoute(ex, method);
             } else if ("/api/projects".equals(path)) {
                 projectsRoute(ex, method, "");
             } else if (path.startsWith("/api/projects/")) {
@@ -671,6 +673,16 @@ public final class Server {
 
     // ------------------------------------------------------------ projects
 
+    /** Re-checks every project for a running process/HTTP endpoint. */
+    private void runningRefreshRoute(HttpExchange ex, String method) throws IOException {
+        if (!"POST".equals(method)) {
+            json(ex, 405, err("POST required"));
+            return;
+        }
+        List<Map<String, Object>> results = proc.checkAllRunning();
+        json(ex, 200, Map.of("results", results));
+    }
+
     private void projectsRoute(HttpExchange ex, String method, String rest) throws IOException {
         if (rest.isEmpty()) {
             if ("GET".equals(method)) {
@@ -757,6 +769,13 @@ public final class Server {
                 }
                 m.put("launchConfigs", lcIds);
                 json(ex, 200, m);
+            }
+            case "/check-running" -> {
+                if (!"POST".equals(method)) {
+                    json(ex, 405, err("POST required"));
+                    return;
+                }
+                json(ex, 200, proc.checkRunning(p));
             }
             case "/refresh" -> {
                 if (!"POST".equals(method)) {

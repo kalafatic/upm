@@ -125,6 +125,27 @@ public final class Main {
         watchdog.setDaemon(true);
         watchdog.start();
 
+        // One-time deep discovery after startup: detects products started from
+        // Eclipse/debuggers on non-default ports without delaying the HTTP UI.
+        Thread runningCheck = new Thread(() -> {
+            try {
+                Thread.sleep(1200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (currentConfig == null) {
+                return;
+            }
+            try {
+                proc.checkAllRunning();
+            } catch (Throwable e) {
+                log("WARN", "Initial running check failed: " + e.getMessage());
+            }
+        }, "upm-running-check");
+        runningCheck.setDaemon(true);
+        runningCheck.start();
+
         if (app.webServerEnabled && app.webServerAutoStart) {
             if (app.openBrowser) {
                 openBrowser("http://" + app.host + ":" + currentPort + "/", app);
