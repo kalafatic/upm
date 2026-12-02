@@ -437,8 +437,10 @@ public final class Probe {
             if (!normalized.startsWith("{")) {
                 continue;
             }
+            // The API identity is "ENR". The independent Web listener also
+            // serves /health but identifies itself as "ENR Web" with a generic
+            // status=UP; it must not be mistaken for the API.
             if (normalized.contains("\"application\":\"ENR\"")
-                    || normalized.contains("\"status\":\"UP\"")
                     || normalized.contains("\"status\":\"healthy\"")) {
                 return true;
             }

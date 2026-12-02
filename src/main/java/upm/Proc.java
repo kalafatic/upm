@@ -466,7 +466,33 @@ public final class Proc {
 
     /** Public helper for startup reconciliation. */
     public boolean externalLive(Config.Project p, State.ProjectState ps) {
-        return serviceLive(p, ps);
+        return externalAlive(p, ps);
+    }
+
+    /**
+     * Liveness of an externally detected service. Uses the stored port and the
+     * product's identity contract first, so an ENR API detected on 28780 stays
+     * alive even when the selected launch configuration's readiness port is the
+     * independent Web listener on 28880.
+     */
+    private boolean externalAlive(Config.Project p, State.ProjectState ps) {
+        if (p == null || ps == null) {
+            return false;
+        }
+        if (ps.boundPort > 0) {
+            ServiceMatch match = identifyService(p, null, Set.of(ps.boundPort));
+            if (match != null) {
+                return true;
+            }
+        }
+        Config.LaunchConfig lc = p.launch(ps.launchConfig);
+        if (lc == null) {
+            lc = p.defaultLaunch();
+        }
+        if (lc == null) {
+            return false;
+        }
+        return serviceVerified(p, lc, livePort(p, lc, ps));
     }
 
     private boolean serviceLive(Config.Project p, State.ProjectState ps) {
@@ -1490,8 +1516,9 @@ public final class Proc {
         if (lc == null && p != null) {
             lc = p.defaultLaunch();
         }
-        int port = p != null && lc != null ? livePort(p, lc, ps) : ps.boundPort;
-        boolean live = p != null && lc != null && serviceVerified(p, lc, port);
+        int port = ps.boundPort > 0 ? ps.boundPort
+                : (p != null && lc != null ? livePort(p, lc, ps) : 0);
+        boolean live = externalAlive(p, ps);
         List<long[]> pids = p != null ? findExternalPids(p) : List.of();
         if (live || !pids.isEmpty()) {
             if (live) {
