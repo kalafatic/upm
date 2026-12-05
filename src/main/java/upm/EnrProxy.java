@@ -22,9 +22,16 @@ import java.util.Map;
 public final class EnrProxy {
 
     private final State state;
+    private final String baseOverride;
 
     public EnrProxy(State state) {
+        this(state, null);
+    }
+
+    /** Explicit endpoint (used by diagnostics and tests); {@code null} = config. */
+    public EnrProxy(State state, String baseOverride) {
         this.state = state;
+        this.baseOverride = baseOverride;
     }
 
     public Config.Project enr() {
@@ -41,6 +48,9 @@ public final class EnrProxy {
     }
 
     private String base() {
+        if (baseOverride != null && !baseOverride.isBlank()) {
+            return baseOverride;
+        }
         Config.Project p = enr();
         return p == null ? null : p.apiBase;
     }
@@ -111,7 +121,7 @@ public final class EnrProxy {
         if (!allowed) {
             return err("ENR action not allowed through UPM");
         }
-        Map<String, Object> last = err("ENR unreachable");
+        Map<String, Object> last = null;
         for (String base : bases()) {
             try {
                 HttpURLConnection conn = (HttpURLConnection) new URL(base + subPath).openConnection();
@@ -133,16 +143,22 @@ public final class EnrProxy {
                     if (code >= 200 && code < 300) {
                         return parsed;
                     }
+                    // A structured error from the provider is authoritative; do
+                    // not let a 404 from the alternate API family mask it.
                     last = parsed;
                 } catch (Exception e) {
-                    last = err(resp);
-                    last.put("httpCode", code);
+                    if (last == null) {
+                        last = err(resp);
+                        last.put("httpCode", code);
+                    }
                 }
             } catch (IOException e) {
-                last = err("ENR request failed: " + e.getMessage());
+                if (last == null) {
+                    last = err("ENR request failed: " + e.getMessage());
+                }
             }
         }
-        return last;
+        return last == null ? err("ENR unreachable at " + String.join(" or ", bases())) : last;
     }
 
     private static Map<String, Object> err(String msg) {

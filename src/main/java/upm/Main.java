@@ -75,19 +75,20 @@ public final class Main {
         state.restore();
         stateRef = state;
         Proc proc = new Proc(app, state);
-        Ops ops = new Ops(app, state, proc);
-        Metrics metrics = new Metrics();
+        EnrProxy enr = new EnrProxy(state);
+        Gpu gpu = new Gpu(app, state, enr);
+        Ops ops = new Ops(app, state, proc, gpu);
+        Metrics metrics = new Metrics(gpu);
         metrics.configure(app.monitorRefreshMs, 3600);
         metrics.startSampling();
         metricsRef = metrics;
-        EnrProxy enr = new EnrProxy(state);
         Diag diag = new Diag(state, proc);
         Dash dash = new Dash(app);
 
         reconcile(state, proc);
 
         if (app.webServerEnabled && app.webServerAutoStart) {
-            Server server = new Server(app, state, ops, proc, diag, enr, dash, metrics, store);
+            Server server = new Server(app, state, ops, proc, diag, enr, dash, metrics, store, gpu);
             serverRef = server;
             server.start();
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {

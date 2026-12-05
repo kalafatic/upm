@@ -21,6 +21,8 @@ let state = {
   enr: null,
   dashboard: null,
   settings: {},
+  gpu: null,
+  gpuDiag: null,
   // Immediate, per-project/per-action feedback (survives snapshots).
   actionFeedback: {},
 };
@@ -196,6 +198,9 @@ async function finishAction(op, key, label, type) {
     opId: op.id, detail });
   const target = p ? p.name : (key === "workspace" ? "workspace" : key);
   toast(level, target, label + " — " + status, detail);
+  if (String(type || "").startsWith("gpu")) {
+    loadGpu(true);
+  }
   renderIfVisible();
   renderGlobalActionStatus();
 }
@@ -305,7 +310,7 @@ function stateBadge(s) { return '<span class="badge st-' + (s || "UNKNOWN") + '"
 const BUILD_TYPES = new Set(["build", "cleanbuild", "update", "package", "verify",
   "install", "validate", "buildmodule", "buildproduct", "exportproduct",
   "buildplugins", "buildfeatures", "buildp2repository", "publishupdatesite",
-  "exportlinux", "exportwindows", "exportmacosx", "exportall"]);
+  "exportlinux", "exportwindows", "exportmacosx", "exportall", "buildall"]);
 const TEST_TYPES = new Set(["test"]);
 function opStatusLabel(op) {
   const s = (op && op.status) || "UNKNOWN";
@@ -502,6 +507,7 @@ function switchView(name) {
   document.querySelectorAll(".view-btn").forEach((b) =>
     b.classList.toggle("active", b.dataset.view === name));
   renderIfVisible();
+  if (name === "gpu") loadGpu(false);
 }
 
 function renderIfVisible() {
@@ -510,6 +516,7 @@ function renderIfVisible() {
     case "projects": renderProjects(); break;
     case "architecture": renderArchitecture(); break;
     case "monitoring": renderMonitoring(); break;
+    case "gpu": renderGpu(); break;
     case "ports": renderPorts(); break;
     case "workspaces": renderWorkspaces(); break;
     case "operations": renderOperations(); break;
@@ -522,6 +529,7 @@ function renderAll() {
   renderProjects();
   renderArchitecture();
   renderMonitoring();
+  renderGpu();
   renderWorkspaces();
   renderOperations();
   renderSettings();
@@ -1275,6 +1283,8 @@ function buildContextMenu(anchor, p) {
 function opLabel(k) {
   return { run: "Run", stop: "Stop", restart: "Restart",
     launchAll: "Launch All", stopAll: "Stop All", restartAll: "Restart All",
+    buildAll: "Build All",
+    gpuUnload: "GPU Unload", gpuUnloadAll: "GPU Unload All", gpuRelease: "GPU Release",
     profileLaunch: "Profile Launch", profileStop: "Profile Stop",
     build: "Build", cleanBuild: "Clean Build", update: "Resolve Dependencies",
     test: "Test", ftest: "Functional Test",
@@ -3075,6 +3085,20 @@ document.addEventListener("click", (e) => {
     downloadFTest(fmt, scope, { runId: runId ? Number(runId) : undefined });
     return;
   }
+  const gpuUnloadBtn = e.target.closest("[data-gpu-unload]");
+  if (gpuUnloadBtn) {
+    const [rt, model] = gpuUnloadBtn.dataset.gpuUnload.split("|");
+    gpuUnloadModel(rt, model);
+    return;
+  }
+  const gpuRes = e.target.closest("[data-gpu-res]");
+  if (gpuRes) {
+    api("/api/gpu/reservations/" + encodeURIComponent(gpuRes.dataset.gpuRes),
+      { method: "DELETE" })
+      .then(() => { toast("info", "GPU reservation", "Reservation cancelled"); loadGpu(true); })
+      .catch((er) => toast("error", "Cancel failed", er.message));
+    return;
+  }
   const act = e.target.closest("[data-act]");
   if (act) {
     const p = act.dataset.p;
@@ -3121,6 +3145,12 @@ document.querySelectorAll(".view-btn").forEach((b) => {
 
 $("#btn-refresh").onclick = () => refreshState();
 $("#btn-check-running").onclick = () => checkRunning(null);
+$("#btn-gpu-refresh").onclick = () => loadGpu(true);
+$("#btn-gpu-release").onclick = () => gpuReleaseIdle();
+$("#btn-gpu-unload-all").onclick = () => gpuUnloadAll();
+$("#btn-gpu-reserve").onclick = () => gpuReserve();
+$("#btn-gpu-diag").onclick = () => loadGpuDiagnostics();
+$("#btn-build-all").onclick = () => runOpWithFeedback("buildAll", "workspace", null, null, null, "workspace");
 $("#btn-launch-all").onclick = () => runOpWithFeedback("launchAll", "workspace", null, null, null, "workspace");
 $("#btn-stop-all").onclick = () => confirmDialog("Stop All",
   "Stop every running project in this workspace?", () =>
@@ -3192,6 +3222,331 @@ $("#confirm-backdrop").addEventListener("click", (e) => {
     }
   }, 8000);
 })();
+
+
+// ================================================================ GPU
+
+function fmtMb(bytes) {
+  if (bytes == null || bytes < 0) return "—";
+  const mb = bytes / (1024 * 1024);
+  return mb >= 1024 ? (mb / 1024).toFixed(1) + " GB" : Math.round(mb) + " MB";
+}
+function fmtPct(v) { return v == null || v < 0 ? "—" : v + "%"; }
+
+let gpuLoading = false;
+async function loadGpu(force) {
+  if (gpuLoading) return;
+  gpuLoading = true;
+  try {
+    state.gpu = await api("/api/gpu" + (force ? "?refresh=1" : ""));
+    if (activeView === "gpu") renderGpu();
+  } catch (e) {
+    const box = $("#gpu-devices");
+    if (activeView === "gpu" && box) {
+      box.innerHTML = '<p class="err-text">GPU status unavailable: ' + esc(e.message) + "</p>";
+    }
+  } finally {
+    gpuLoading = false;
+  }
+}
+
+function renderGpu() {
+  if (activeView !== "gpu") return;
+  const g = state.gpu;
+  const summary = $("#gpu-summary");
+  if (!g) {
+    if (summary) summary.textContent = "loading…";
+    return;
+  }
+  const devices = g.devices || [];
+  summary.textContent = devices.length
+    ? "nvidia-smi · driver " + (devices[0].driver || "?") + " · CUDA " + (devices[0].cudaVersion || "?")
+    : "no NVIDIA GPU detected";
+
+  const box = $("#gpu-devices");
+  box.innerHTML = "";
+  if (!devices.length) {
+    box.appendChild(el("p", "muted", g.error || "No GPU detected."));
+  }
+  for (const d of devices) {
+    const total = Math.max(1, d.totalBytes || 0);
+    const used = Math.max(0, d.usedBytes || 0);
+    const pct = Math.min(100, Math.round(100 * used / total));
+    const color = pct > 85 ? "var(--err)" : pct > 60 ? "var(--warn)" : "var(--ok)";
+    const card = el("div", "metric-card");
+    card.innerHTML =
+      '<div class="m-title">GPU ' + d.index + ' · ' + esc(d.name) + "</div>" +
+      '<div class="m-value">' + Math.round(used / 1048576) + " / " +
+        Math.round(total / 1048576) + " MB</div>" +
+      '<div class="m-sub">free ' + Math.round((d.freeBytes || 0) / 1048576) +
+        " MB · reservable " + Math.round((d.availableBytes != null ? d.availableBytes : d.freeBytes || 0) / 1048576) + " MB</div>" +
+      '<div style="height:6px;background:var(--panel2);border-radius:3px;overflow:hidden;margin:6px 0">' +
+        '<div style="height:100%;width:' + pct + "%;background:" + color + '"></div></div>' +
+      '<div class="m-sub">util ' + fmtPct(d.utilPercent) + " · mem " + fmtPct(d.memUtilPercent) +
+        " · " + (d.temperatureC >= 0 ? d.temperatureC + "°C" : "—") +
+        " · " + (d.powerW >= 0 ? d.powerW.toFixed(1) + " W" : "—") + "</div>";
+    box.appendChild(card);
+  }
+
+  const warn = $("#gpu-warnings");
+  warn.innerHTML = "";
+  for (const w of (g.warnings || [])) {
+    const line = el("div", "warn-text", "⚠ " + w);
+    warn.appendChild(line);
+  }
+
+  renderGpuProcesses(g.processes || []);
+  renderGpuModels(g.loadedModels || []);
+  renderGpuVerification(g.lastRelease);
+  renderGpuReservations(g.reservations || [], devices);
+  if (state.gpuDiag) renderGpuDiagnostics();
+}
+
+function renderGpuProcesses(procs) {
+  $("#gpu-process-count").textContent = "(" + procs.length + ")";
+  const box = $("#gpu-processes");
+  box.innerHTML = "";
+  if (!procs.length) {
+    box.appendChild(el("p", "muted", "No GPU compute processes reported by nvidia-smi."));
+    return;
+  }
+  const t = el("table", "tbl");
+  t.innerHTML = "<thead><tr><th>PID</th><th>Process</th><th>Owner</th><th>VRAM</th>" +
+    "<th>Releasable</th><th>Note</th></tr></thead>";
+  const tb = el("tbody");
+  for (const p of procs) {
+    const tr = el("tr", "tone-" + (p.managed ? "ok" : (p.releasable ? "warn" : "muted")));
+    const owner = p.managed
+      ? '<span class="badge tone-ok">' + esc(p.owner || "managed") + "</span>"
+      : (p.releasable
+        ? '<span class="badge tone-warn">' + esc(p.owner) + "</span>"
+        : '<span class="badge tone-muted">unmanaged</span>');
+    tr.innerHTML = "<td class='mono'>" + p.pid + "</td>" +
+      "<td><div>" + esc(p.name || "?") + "</div>" +
+        "<div class='muted mono' style='font-size:10px'>" + esc(p.exe || p.cmdline || "") + "</div></td>" +
+      "<td>" + owner + "</td>" +
+      "<td class='mono'>" + fmtMb(p.usedBytes) + "</td>" +
+      "<td>" + (p.releasable ? "via runtime" : '<span class="muted">no</span>') + "</td>" +
+      "<td class='muted'>" + esc(p.note || "") + "</td>";
+    tb.appendChild(tr);
+  }
+  t.appendChild(tb);
+  box.appendChild(t);
+}
+
+function renderGpuModels(models) {
+  $("#gpu-model-count").textContent = "(" + models.length + ")";
+  const box = $("#gpu-models");
+  box.innerHTML = "";
+  if (!models.length) {
+    box.appendChild(el("p", "muted", "No models are currently loaded in ENR or Ollama."));
+    return;
+  }
+  const t = el("table", "tbl");
+  t.innerHTML = "<thead><tr><th>Runtime</th><th>Model</th><th>State</th><th>Sessions</th>" +
+    "<th>Size / VRAM</th><th></th></tr></thead>";
+  const tb = el("tbody");
+  for (const m of models) {
+    const vram = m.vramKnown ? fmtMb(m.vramBytes) : "VRAM via process";
+    const size = m.weightBytes >= 0 ? fmtMb(m.weightBytes) : "—";
+    const tr = el("tr");
+    tr.innerHTML = "<td><span class='tag'>" + esc(m.runtime) + "</span></td>" +
+      "<td><b>" + esc(m.id) + "</b>" + (m.detail ? "<div class='muted' style='font-size:10px'>" +
+        esc(m.detail) + "</div>" : "") + "</td>" +
+      "<td>" + esc(m.state || "loaded") + "</td>" +
+      "<td class='mono'>" + (m.activeSessions > 0 ? m.activeSessions : "0") + "</td>" +
+      "<td class='mono'>" + size + (m.vramKnown ? " / " + vram : " / " + vram) + "</td>" +
+      "<td><button class='btn btn-sm btn-danger' data-gpu-unload='" +
+        esc(m.runtime + "|" + m.id) + "'>Unload…</button></td>";
+    tb.appendChild(tr);
+  }
+  t.appendChild(tb);
+  box.appendChild(t);
+}
+
+function renderGpuVerification(rel) {
+  const box = $("#gpu-verification");
+  box.innerHTML = "";
+  if (!rel) {
+    box.appendChild(el("p", "muted",
+      "No release has been verified yet. Unload a model to capture before/after nvidia-smi measurements."));
+    return;
+  }
+  const failed = (rel.failed || []).length;
+  const tone = rel.cancelled ? "warn" : (failed ? "err" : (rel.recoveredBytes > 0 ? "ok" : "warn"));
+  const head = el("div", "row");
+  head.innerHTML = '<span class="badge tone-' + tone + '">' +
+    (rel.cancelled ? "CANCELLED" : failed ? "FAILED" : "VERIFIED") + "</span> " +
+    "<b>" + (rel.unloaded || 0) + "</b> unloaded · <b>" + fmtMb(rel.recoveredBytes) +
+    "</b> physically recovered · " + (rel.elapsedMs || 0) + " ms";
+  box.appendChild(head);
+
+  const kv = el("div", "kv");
+  kv.style.marginTop = "8px";
+  kv.innerHTML =
+    "<div class='k'>Requested</div><div class='v'>" + (rel.requested || 0) + "</div>" +
+    "<div class='k'>Accepted by runtime</div><div class='v'>" + (rel.accepted || 0) + "</div>" +
+    "<div class='k'>Unloaded (gone from runtime)</div><div class='v'>" + (rel.unloaded || 0) + "</div>" +
+    "<div class='k'>VRAM before</div><div class='v'>" + fmtMb((rel.before || {}).totalUsedBytes) + "</div>" +
+    "<div class='k'>VRAM after</div><div class='v'>" + fmtMb((rel.after || {}).totalUsedBytes) + "</div>" +
+    "<div class='k'>Physically recovered</div><div class='v'>" + fmtMb(rel.recoveredBytes) + "</div>";
+  box.appendChild(kv);
+
+  if ((rel.attempts || []).length) {
+    const t = el("table", "tbl");
+    t.style.marginTop = "8px";
+    t.innerHTML = "<thead><tr><th>Runtime</th><th>Model</th><th>Accepted</th>" +
+      "<th>Gone</th><th>Message</th></tr></thead>";
+    const tb = el("tbody");
+    for (const a of rel.attempts) {
+      const tr = el("tr", "tone-" + (a.gone ? "ok" : (a.requested ? "err" : "muted")));
+      tr.innerHTML = "<td>" + esc(a.runtime) + "</td><td>" + esc(a.model) + "</td>" +
+        "<td>" + (a.accepted ? "yes" : "no") + "</td>" +
+        "<td>" + (a.gone ? "yes" : "no") + "</td>" +
+        "<td class='muted'>" + esc(a.message || "") + "</td>";
+      tb.appendChild(tr);
+    }
+    t.appendChild(tb);
+    box.appendChild(t);
+  }
+
+  if ((rel.remainingConsumers || []).length) {
+    const rem = el("div", "muted");
+    rem.style.marginTop = "8px";
+    rem.textContent = "Remaining GPU consumers: " + rel.remainingConsumers.map(
+      (p) => (p.name || p.pid) + " (" + fmtMb(p.usedBytes) + ", " + p.owner + ")").join(", ");
+    box.appendChild(rem);
+  }
+  for (const w of (rel.warnings || [])) {
+    box.appendChild(el("div", "warn-text", "⚠ " + w));
+  }
+  for (const f of (rel.failed || [])) {
+    box.appendChild(el("div", "err-text", "✖ " + f));
+  }
+}
+
+function renderGpuReservations(list, devices) {
+  const sel = $("#gpu-res-gpu");
+  const current = sel.value;
+  sel.innerHTML = "";
+  for (const d of devices) {
+    const o = document.createElement("option");
+    o.value = d.uuid || String(d.index);
+    o.textContent = "GPU " + d.index + " — " + d.name;
+    sel.appendChild(o);
+  }
+  if (current) sel.value = current;
+  const box = $("#gpu-reservations");
+  box.innerHTML = "";
+  if (!list.length) {
+    box.appendChild(el("p", "muted", "No active VRAM reservations."));
+    return;
+  }
+  const t = el("table", "tbl");
+  t.innerHTML = "<thead><tr><th>ID</th><th>GPU</th><th>Reserved</th><th>Owner</th>" +
+    "<th>Note</th><th>Expires</th><th></th></tr></thead>";
+  const tb = el("tbody");
+  for (const r of list) {
+    const tr = el("tr");
+    tr.innerHTML = "<td class='mono'>" + esc(r.id) + "</td><td class='mono'>" + esc(r.gpu) + "</td>" +
+      "<td class='mono'>" + fmtMb(r.bytes) + "</td><td>" + esc(r.owner) + "</td>" +
+      "<td class='muted'>" + esc(r.note || "") + "</td><td>" + fmtTime(r.expiresAt) + "</td>" +
+      "<td><button class='btn btn-sm' data-gpu-res='" + esc(r.id) + "'>Cancel</button></td>";
+    tb.appendChild(tr);
+  }
+  t.appendChild(tb);
+  box.appendChild(t);
+}
+
+function gpuUnloadModel(runtime, model) {
+  confirmDialog("Unload model",
+    "Unload <b>" + esc(model) + "</b> from <b>" + esc(runtime) + "</b>?<br><br>" +
+    "UPM will capture VRAM before and after the unload and report whether memory was " +
+    "physically recovered. Models with active sessions may refuse to unload.",
+    () => runOpWithFeedback("gpuUnload", "workspace", null, null,
+      { runtime: runtime, model: model, force: false, waitMs: 15000 }, "gpu"));
+}
+
+function gpuUnloadAll() {
+  confirmDialog("Unload all managed LLMs",
+    "Unload every model loaded in ENR and Ollama, then verify VRAM recovery?<br><br>" +
+    "UPM never terminates GPU processes; only models owned by these runtimes are unloaded.",
+    () => runOpWithFeedback("gpuUnloadAll", "workspace", null, null,
+      { force: false, waitMs: 15000 }, "gpu"));
+}
+
+function gpuReleaseIdle() {
+  confirmDialog("Release safely releasable GPU resources",
+    "Unload idle models (no active sessions) from managed runtimes and verify the VRAM change?",
+    () => runOpWithFeedback("gpuRelease", "workspace", null, null,
+      { waitMs: 15000 }, "gpu"));
+}
+
+async function gpuReserve() {
+  const mb = Number($("#gpu-res-mb").value || 0);
+  const ttl = Number($("#gpu-res-ttl").value || 60);
+  if (!(mb > 0)) {
+    toast("error", "Reservation", "Enter a reservation size in MB");
+    return;
+  }
+  try {
+    const r = await api("/api/gpu/reservations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        gpu: $("#gpu-res-gpu").value,
+        mb: mb,
+        ttlSeconds: ttl * 60,
+        note: $("#gpu-res-note").value,
+      }),
+    });
+    $("#gpu-res-status").textContent = "Reserved " + r.id;
+    toast("success", "GPU reservation", r.id + " · " + mb + " MB");
+    loadGpu(true);
+  } catch (e) {
+    toast("error", "Reservation failed", e.message);
+  }
+}
+
+async function loadGpuDiagnostics() {
+  try {
+    state.gpuDiag = await api("/api/gpu/diagnostics");
+    renderGpuDiagnostics();
+  } catch (e) {
+    $("#gpu-diag").innerHTML = '<p class="err-text">' + esc(e.message) + "</p>";
+  }
+}
+
+function renderGpuDiagnostics() {
+  const d = state.gpuDiag;
+  const box = $("#gpu-diag");
+  if (!d || activeView !== "gpu") return;
+  box.innerHTML = "";
+  const kv = el("div", "kv");
+  kv.innerHTML =
+    "<div class='k'>nvidia-smi</div><div class='v'>" + (d.nvidiaSmiAvailable ? "available" : "missing") + "</div>" +
+    "<div class='k'>CUDA version</div><div class='v'>" + esc(d.cudaVersion || "—") + "</div>" +
+    "<div class='k'>Devices</div><div class='v'>" + d.devices + "</div>" +
+    "<div class='k'>Unmanaged GPU processes</div><div class='v'>" + (d.unmanagedProcesses || []).length + "</div>";
+  box.appendChild(kv);
+  const caps = d.capabilities || {};
+  const t = el("table", "tbl");
+  t.style.marginTop = "8px";
+  t.innerHTML = "<thead><tr><th>Capability</th><th>State</th></tr></thead>";
+  const tb = el("tbody");
+  for (const [k, v] of Object.entries(caps)) {
+    const tr = el("tr");
+    tr.innerHTML = "<td>" + esc(k) + "</td><td>" +
+      (v === true ? '<span class="ok-text">yes</span>'
+        : v === false ? '<span class="err-text">no</span>' : esc(String(v))) + "</td>";
+    tb.appendChild(tr);
+  }
+  t.appendChild(tb);
+  box.appendChild(t);
+  for (const n of (d.notes || [])) {
+    box.appendChild(el("div", "muted", "• " + n));
+  }
+}
 
 // ================================================================ ARCHITECTURE
 
@@ -4219,3 +4574,9 @@ setInterval(() => {
   if (activeView !== "ports" || document.hidden) return;
   refreshPorts(false);
 }, 15000);
+
+// GPU status refresh (server caches nvidia-smi for ~1 s)
+setInterval(() => {
+  if (activeView !== "gpu" || document.hidden) return;
+  loadGpu(false);
+}, 5000);

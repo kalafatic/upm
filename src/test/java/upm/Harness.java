@@ -13,12 +13,13 @@ final class Harness implements AutoCloseable {
     final Ops ops;
     final Metrics metrics;
     final EnrProxy enr;
+    final Gpu gpu;
     final Diag diag;
     final Dash dash;
     final Server server;
 
     private Harness(Path tmp, App app, WsStore store, State state, Proc proc, Ops ops,
-            Metrics metrics, EnrProxy enr, Diag diag, Dash dash, Server server) {
+            Metrics metrics, EnrProxy enr, Gpu gpu, Diag diag, Dash dash, Server server) {
         this.tmp = tmp;
         this.app = app;
         this.store = store;
@@ -27,6 +28,7 @@ final class Harness implements AutoCloseable {
         this.ops = ops;
         this.metrics = metrics;
         this.enr = enr;
+        this.gpu = gpu;
         this.diag = diag;
         this.dash = dash;
         this.server = server;
@@ -51,13 +53,15 @@ final class Harness implements AutoCloseable {
         Main.selfPid = ProcessHandle.current().pid();
         State state = new State(app);
         Proc proc = new Proc(app, state);
-        Ops ops = new Ops(app, state, proc);
-        Metrics metrics = new Metrics();
         EnrProxy enr = new EnrProxy(state);
+        Gpu gpu = new Gpu(app, state, enr);
+        Ops ops = new Ops(app, state, proc, gpu);
+        Metrics metrics = new Metrics(gpu);
         Diag diag = new Diag(state, proc);
         Dash dash = new Dash(app);
-        Server server = new Server(app, state, ops, proc, diag, enr, dash, metrics, store);
-        return new Harness(tmp, app, store, state, proc, ops, metrics, enr, diag, dash, server);
+        Server server = new Server(app, state, ops, proc, diag, enr, dash, metrics, store, gpu);
+        return new Harness(tmp, app, store, state, proc, ops, metrics, enr, gpu, diag, dash,
+                server);
     }
 
     @Override

@@ -36,6 +36,19 @@ Environment: `JAVA_HOME` resolved per project — Java 21 for the RCP apps; **Ja
 | enr | build (full reactor, JDK 25) | **SUCCEEDED** |
 | enr | test | **SUCCEEDED** |
 
+## Build All (workspace-wide operation)
+
+`buildAll` is a global operation exposed next to **Launch All** in the top bar and over `POST /api/ops` (`{"type":"buildAll","project":"workspace"}`).
+
+- Runs every project's configured `build` command (same command as the per-project **Build** button) sequentially, so the full reactor — all modules, features, products, p2 repositories and Tycho/Maven plugins — is resolved, compiled and packaged.
+- Order is dependency-aware: `startupAfter` rank first, ENR (the native runtime base) before the RCP products, then workspace declaration order.
+- A failure does not abort the run; the remaining projects are still built and the operation fails with a per-project result list. Each project section is written to `state/operations/<id>.log` (the log is appended across projects, not replaced).
+- Projects whose runtime is STARTING/RUNNING/READY/EXTERNAL are skipped and reported: a `clean` build would replace the artifacts the running process uses.
+- Only one Build All may run at a time (`409` with the active operation id otherwise).
+- Progress (`completedModules`/`totalModules`, phase, current module) reflects the project currently being built.
+
+Verified 2026-12-03 on the `default` workspace: full run 196 and re-runs 197/198. `TRYST` (11 modules), `EVO-Code` (17) and `EVO-Studio` (13) built successfully from the workspace operation; `EVO` (32) and `ENR` (14) were skipped because their runtimes were EXTERNAL (Eclipse-launched). The same `clean verify` commands were also executed standalone: EVO (32 modules, BUILD SUCCESS), ENR (14), TRYST, EVO-Code, EVO-Studio — all SUCCESS.
+
 ## Reliability notes
 - Conflicting operations on the same working tree are prevented (one active op per project; builds refused while the project runtime is STARTING/RUNNING/READY).
 - Simultaneous operations on different projects run safely (verified: evo + tryst + dstudio + enr tests concurrently).

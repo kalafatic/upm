@@ -28,6 +28,7 @@ public final class Ops {
     private final App app;
     private final State state;
     private final Proc proc;
+    private final Gpu gpu;
     private final Map<Long, Thread> threads = new ConcurrentHashMap<>();
     private final Map<String, String> projectOp = new ConcurrentHashMap<>();
 
@@ -36,10 +37,11 @@ public final class Ops {
     private static final Pattern TESTS_RUN = Pattern.compile(
             "Tests run:\\s*(\\d+),\\s*Failures:\\s*(\\d+),\\s*Errors:\\s*(\\d+),\\s*Skipped:\\s*(\\d+)");
 
-    public Ops(App app, State state, Proc proc) {
+    public Ops(App app, State state, Proc proc, Gpu gpu) {
         this.app = app;
         this.state = state;
         this.proc = proc;
+        this.gpu = gpu;
     }
 
     // ------------------------------------------------------------- submission
@@ -47,9 +49,36 @@ public final class Ops {
     public synchronized String submit(String projectId, String type, String mode,
             Integer port, Map<String, Object> extra) {
         boolean global = "launchAll".equals(type) || "stopAll".equals(type)
-                || "restartAll".equals(type);
+                || "restartAll".equals(type) || "buildAll".equals(type)
+                || isGpuOp(type);
         boolean profileOp = "profileLaunch".equals(type) || "profileStop".equals(type);
         Config cfg = Main.currentConfig;
+        if ("buildAll".equals(type)) {
+            if (cfg == null) {
+                return "{\"error\":\"No workspace configuration loaded.\"}";
+            }
+            synchronized (state.ops) {
+                for (State.Op active : state.ops.values()) {
+                    if ("buildAll".equals(active.type) && "RUNNING".equals(active.status)) {
+                        return "{\"error\":\"Build All is already running (operation #"
+                                + active.id + ").\"}";
+                    }
+                }
+            }
+        }
+        if (isGpuOp(type)) {
+            if (gpu == null) {
+                return "{\"error\":\"GPU management is not available in this instance.\"}";
+            }
+            synchronized (state.ops) {
+                for (State.Op active : state.ops.values()) {
+                    if (isGpuOp(active.type) && "RUNNING".equals(active.status)) {
+                        return "{\"error\":\"A GPU operation is already running (operation #"
+                                + active.id + ").\"}";
+                    }
+                }
+            }
+        }
         if (!global && !profileOp) {
             if (cfg == null || cfg.project(projectId) == null) {
                 return "{\"error\":\"Unknown project: " + projectId + "\"}";
@@ -126,7 +155,8 @@ public final class Ops {
 
     private void release(State.Op op) {
         if (!("launchAll".equals(op.type) || "stopAll".equals(op.type)
-                || "restartAll".equals(op.type))) {
+                || "restartAll".equals(op.type) || "buildAll".equals(op.type)
+                || isGpuOp(op.type))) {
             projectOp.remove(op.projectId, op.type);
         }
         threads.remove(op.id);
@@ -154,6 +184,10 @@ public final class Ops {
                 case "launchAll" -> launchAll(op);
                 case "stopAll" -> stopAll(op);
                 case "restartAll" -> restartAll(op);
+                case "buildAll" -> buildAll(op);
+                case "gpuUnload" -> gpuUnload(op, extra);
+                case "gpuUnloadAll" -> gpuUnloadAll(op, extra);
+                case "gpuRelease" -> gpuRelease(op, extra);
                 case "profileLaunch" -> profileLaunch(op, mode);
                 case "profileStop" -> profileStop(op, mode);
                 case "gitFetch" -> runGit(op, op.projectId, "fetch", null);
@@ -1138,6 +1172,280 @@ public final class Ops {
 
     // ---------------------------------------------------------------- global
 
+    // ---------------------------------------------------------------- gpu
+
+    static boolean isGpuOp(String type) {
+        return "gpuUnload".equals(type) || "gpuUnloadAll".equals(type)
+                || "gpuRelease".equals(type);
+    }
+
+    /**
+     * Unloads one model (or all models of a runtime) and verifies the physical
+     * VRAM change. Failures and non-recovery are reported, never hidden.
+     */
+    private void gpuUnload(State.Op op, Map<String, Object> extra) {
+        String runtime = Json.str(extra, "runtime", "");
+        String model = Json.str(extra, "model", "");
+        boolean force = Json.bool(extra, "force", false);
+        int waitMs = Json.integer(extra, "waitMs", 15000);
+        if (model.isBlank()) {
+            state.finishOp(op, "FAILED", "GPU unload failed.",
+                    "A 'model' is required for gpuUnload.");
+            return;
+        }
+        runGpuRelease(op, Gpu.UnloadSpec.of(runtime, model, force, false, waitMs));
+    }
+
+    private void gpuUnloadAll(State.Op op, Map<String, Object> extra) {
+        String runtime = Json.str(extra, "runtime", "");
+        boolean force = Json.bool(extra, "force", false);
+        int waitMs = Json.integer(extra, "waitMs", 15000);
+        runGpuRelease(op, Gpu.UnloadSpec.of(runtime, null, force, false, waitMs));
+    }
+
+    private void gpuRelease(State.Op op, Map<String, Object> extra) {
+        int waitMs = Json.integer(extra, "waitMs", 15000);
+        runGpuRelease(op, Gpu.UnloadSpec.of("all", null, false, true, waitMs));
+    }
+
+    private void runGpuRelease(State.Op op, Gpu.UnloadSpec spec) {
+        if (gpu == null) {
+            state.finishOp(op, "FAILED", "GPU operation failed.",
+                    "GPU management is not available in this instance.");
+            return;
+        }
+        op.phase = "GPU";
+        op.task = "Measuring VRAM before release";
+        appendBoth(op, "\n=== GPU release: runtime=" + (spec.runtime().isBlank()
+                ? "all" : spec.runtime()) + ", model="
+                + (spec.model() == null ? "*" : spec.model())
+                + (spec.force() ? ", force" : "")
+                + (spec.onlyIdle() ? ", idle only" : "") + " ===\n");
+        appendBoth(op, "Waiting for runtime cleanup and VRAM recovery…\n");
+        Map<String, Object> report;
+        try {
+            report = gpu.unload(spec, line -> appendBoth(op, line + "\n"),
+                    () -> op.cancelRequested);
+        } catch (RuntimeException e) {
+            state.finishOp(op, "FAILED", "GPU release failed.", e.getMessage());
+            return;
+        }
+        int requested = (int) Json.longVal(report, "requested", 0);
+        int accepted = (int) Json.longVal(report, "accepted", 0);
+        int unloaded = (int) Json.longVal(report, "unloaded", 0);
+        long recoveredMb = Json.longVal(report, "recoveredMb", 0);
+        boolean cancelled = Json.bool(report, "cancelled", false);
+        @SuppressWarnings("unchecked")
+        List<Object> failed = report.get("failed") instanceof List<?> l
+                ? new ArrayList<>(l) : new ArrayList<>();
+
+        StringBuilder detail = new StringBuilder();
+        detail.append("Requested: ").append(requested)
+                .append(", accepted: ").append(accepted)
+                .append(", unloaded: ").append(unloaded)
+                .append(", physically recovered: ").append(recoveredMb).append(" MB\n");
+        for (Object o : report.getOrDefault("attempts", List.of()) instanceof List<?> l
+                ? l : List.of()) {
+            if (o instanceof Map<?, ?> a) {
+                detail.append(a.get("runtime")).append('/').append(a.get("model"))
+                        .append(": ").append(a.get("gone") != null && Boolean.TRUE.equals(
+                                a.get("gone")) ? "gone" : String.valueOf(a.get("message")))
+                        .append('\n');
+            }
+        }
+        if (!failed.isEmpty()) {
+            detail.append("Failures:\n");
+            for (Object f : failed) {
+                detail.append("- ").append(f).append('\n');
+            }
+        }
+        Object warnings = report.get("warnings");
+        if (warnings instanceof List<?> wl) {
+            for (Object w : wl) {
+                detail.append("Warning: ").append(w).append('\n');
+            }
+        }
+        if (report.get("remainingConsumers") instanceof List<?> rl && !rl.isEmpty()) {
+            detail.append("Remaining GPU consumers:\n");
+            for (Object o : rl) {
+                if (o instanceof Map<?, ?> m) {
+                    detail.append("- ").append(m.get("owner")).append(" pid ")
+                            .append(m.get("pid")).append(' ')
+                            .append(m.get("name")).append(" — ")
+                            .append(m.get("usedMb")).append(" MB\n");
+                }
+            }
+        }
+        appendBoth(op, "\n" + detail);
+
+        op.phase = "Completion";
+        op.task = "GPU release complete";
+        String summary = "GPU release: " + unloaded + " unloaded, "
+                + recoveredMb + " MB physically recovered"
+                + (failed.isEmpty() ? "" : ", " + failed.size() + " failed") + ".";
+        if (cancelled) {
+            state.finishOp(op, "CANCELLED", summary, detail.toString());
+        } else if (failed.isEmpty()) {
+            state.finishOp(op, "SUCCEEDED", summary, null);
+        } else {
+            state.finishOp(op, "FAILED", summary, detail.toString());
+        }
+        state.notify(failed.isEmpty() && !cancelled ? "success" : "error", "workspace",
+                "GPU release", summary, detail.toString());
+    }
+
+    // ------------------------------------------------------------ build all
+
+    /**
+     * Builds every project in the workspace sequentially, verifying the full
+     * reactor of each product (all modules, features, products and Tycho/Maven
+     * plugins). Failures do not abort the remaining projects so one run gives a
+     * complete verification picture.
+     */
+    private void buildAll(State.Op op) {
+        Config cfg = Main.currentConfig;
+        if (cfg == null) {
+            state.finishOp(op, "FAILED", "Build All failed.", "No workspace configuration loaded.");
+            return;
+        }
+        // Start from an empty log: project sections are appended below.
+        Path opLog = app.opsDir.resolve(op.id + ".log");
+        try {
+            Files.createDirectories(opLog.getParent());
+            Files.writeString(opLog, "", StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+                    java.nio.file.StandardOpenOption.WRITE);
+        } catch (IOException ignored) {
+            // best effort
+        }
+        List<Config.Project> order = orderedBuildProjects(cfg);
+        int ok = 0;
+        int failed = 0;
+        int skipped = 0;
+        List<String> results = new ArrayList<>();
+        for (Config.Project p : order) {
+            if (op.cancelRequested) {
+                state.finishOp(op, "CANCELLED", "Build All cancelled.",
+                        String.join("\n", results));
+                return;
+            }
+            State.ProjectState ps = state.stateFor(p.id);
+            op.phase = "Build: " + p.id;
+            op.task = "Building " + p.id;
+            if (ps.runtimeState.equals("STARTING") || ps.runtimeState.equals("RUNNING")
+                    || ps.runtimeState.equals("READY") || ps.runtimeState.equals("EXTERNAL")) {
+                skipped++;
+                results.add(p.id + ": SKIPPED — runtime is " + ps.runtimeState
+                        + " (stop it first, then run Build All again)");
+                appendBoth(op, "\n=== Build: " + p.id + " — SKIPPED (runtime "
+                        + ps.runtimeState + "); a clean build would replace artifacts the "
+                        + "running process uses ===\n");
+                continue;
+            }
+            Config.CommandBlock block = p.op("build");
+            if (block == null || !block.supported || block.cmd.isEmpty()) {
+                skipped++;
+                results.add(p.id + ": SKIPPED — no build command configured");
+                appendBoth(op, "\n=== Build: " + p.id + " — SKIPPED (no build command) ===\n");
+                continue;
+            }
+            op.currentModule = "";
+            op.completedModules = 0;
+            op.totalModules = block.expectedModules > 0
+                    ? block.expectedModules : p.modules.size();
+            op.progressKnown = op.totalModules > 0;
+            op.phase = "Build: " + p.id;
+            op.task = "Building " + p.id + " (" + p.type + ")";
+            appendBoth(op, "\n=== Build: " + p.id + " (" + p.type + ", "
+                    + op.totalModules + " modules expected) ===\n");
+            int logStart;
+            synchronized (op.live) {
+                logStart = op.live.length();
+            }
+            int exit = exec(op, p, block, "build", null, null, true);
+            if (exit == Integer.MIN_VALUE) {
+                if (op.status.equals("RUNNING")) {
+                    state.finishOp(op, "FAILED", "Build All aborted during " + p.id + ".",
+                            String.join("\n", results));
+                }
+                return;
+            }
+            String slice;
+            synchronized (op.live) {
+                int from = Math.min(logStart, op.live.length());
+                slice = op.live.substring(from);
+            }
+            int successModules = countOccurrences(slice, "SUCCESS [");
+            int failedModules = countOccurrences(slice, "FAILURE [");
+            if (exit == 0) {
+                ok++;
+                results.add(p.id + ": OK (" + successModules + " module lines, exit 0)");
+                appendBoth(op, "\n=== " + p.id + ": BUILD OK (" + successModules
+                        + " module lines) ===\n");
+            } else {
+                failed++;
+                String reason = lastErrorLine(op).replace('\n', ' ').trim();
+                if (reason.length() > 200) {
+                    reason = reason.substring(0, 200) + "…";
+                }
+                results.add(p.id + ": FAILED (exit " + exit + ", "
+                        + failedModules + " failing modules)"
+                        + (reason.isEmpty() ? "" : " — " + reason));
+                appendBoth(op, "\n=== " + p.id + ": BUILD FAILED (exit " + exit + ") ===\n");
+            }
+        }
+        op.currentModule = "";
+        op.phase = "Completion";
+        op.task = "Build All complete";
+        String headline = "Build All: " + ok + " built"
+                + (failed > 0 ? ", " + failed + " failed" : "")
+                + (skipped > 0 ? ", " + skipped + " skipped" : "") + ".";
+        String details = String.join("\n", results);
+        if (failed == 0) {
+            state.finishOp(op, "SUCCEEDED",
+                    headline + (results.isEmpty() ? "" : " " + String.join(" · ", results)),
+                    null);
+        } else {
+            state.finishOp(op, "FAILED", headline, details);
+        }
+        state.notify(failed == 0 ? "success" : "error", "workspace",
+                "Build All", headline, details);
+    }
+
+    /** Dependency-aware build order: ENR first, then startupAfter/declaration order. */
+    private List<Config.Project> orderedBuildProjects(Config cfg) {
+        List<Config.Project> list = new ArrayList<>(cfg.projects);
+        Map<String, Integer> memo = new LinkedHashMap<>();
+        list.sort((a, b) -> {
+            int ra = depRank(cfg, a.id, memo);
+            int rb = depRank(cfg, b.id, memo);
+            if (ra != rb) {
+                return Integer.compare(ra, rb);
+            }
+            boolean enrA = "enr".equals(FuncTest.classify(a));
+            boolean enrB = "enr".equals(FuncTest.classify(b));
+            if (enrA != enrB) {
+                return enrA ? -1 : 1;
+            }
+            return Integer.compare(cfg.projects.indexOf(a), cfg.projects.indexOf(b));
+        });
+        return list;
+    }
+
+    private static int countOccurrences(String text, String needle) {
+        if (text == null || text.isEmpty() || needle == null || needle.isEmpty()) {
+            return 0;
+        }
+        int count = 0;
+        int from = 0;
+        while ((from = text.indexOf(needle, from)) >= 0) {
+            count++;
+            from += needle.length();
+        }
+        return count;
+    }
+
     private void launchAll(State.Op op) {
         Config cfg = Main.currentConfig;
         List<String> order = new ArrayList<>();
@@ -1339,6 +1647,17 @@ public final class Ops {
 
     private int exec(State.Op op, Config.Project p, Config.CommandBlock block,
             String kind, String suiteId, String suiteLabel) {
+        return exec(op, p, block, kind, suiteId, suiteLabel, false);
+    }
+
+    /**
+     * @param appendLog when true, output is appended to the operation log
+     *                  instead of replacing it. Used by multi-project
+     *                  operations such as Build All so the log keeps the
+     *                  output of every project in the run.
+     */
+    private int exec(State.Op op, Config.Project p, Config.CommandBlock block,
+            String kind, String suiteId, String suiteLabel, boolean appendLog) {
         List<String> cmd = block.cmd;
         ProcessBuilder pb = new ProcessBuilder(cmd);
         Path wd = Path.of(p.repoDir);
@@ -1386,10 +1705,17 @@ public final class Ops {
         boolean sawReactor = false;
         java.io.BufferedWriter logWriter = null;
         try {
-            logWriter = Files.newBufferedWriter(opLog, StandardCharsets.UTF_8,
-                    java.nio.file.StandardOpenOption.CREATE,
-                    java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
-                    java.nio.file.StandardOpenOption.WRITE);
+            if (appendLog) {
+                logWriter = Files.newBufferedWriter(opLog, StandardCharsets.UTF_8,
+                        java.nio.file.StandardOpenOption.CREATE,
+                        java.nio.file.StandardOpenOption.APPEND,
+                        java.nio.file.StandardOpenOption.WRITE);
+            } else {
+                logWriter = Files.newBufferedWriter(opLog, StandardCharsets.UTF_8,
+                        java.nio.file.StandardOpenOption.CREATE,
+                        java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+                        java.nio.file.StandardOpenOption.WRITE);
+            }
         } catch (IOException ignored) {
             // best effort
         }
@@ -1568,6 +1894,24 @@ public final class Ops {
             if (op.live.length() > MAX_LIVE_BUFFER) {
                 op.live.delete(0, op.live.length() - MAX_LIVE_BUFFER);
             }
+        }
+    }
+
+    /**
+     * Appends a progress marker to both the live buffer and the operation log
+     * file, so multi-project operations produce a complete, durable log.
+     */
+    private void appendBoth(State.Op op, String text) {
+        append(op, text);
+        Path opLog = app.opsDir.resolve(op.id + ".log");
+        try {
+            Files.createDirectories(opLog.getParent());
+            Files.writeString(opLog, text, StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.APPEND,
+                    java.nio.file.StandardOpenOption.WRITE);
+        } catch (IOException ignored) {
+            // best effort
         }
     }
 

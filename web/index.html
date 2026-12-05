@@ -18,6 +18,7 @@
     <button class="view-btn" data-view="projects">Projects</button>
     <button class="view-btn" data-view="architecture">Architecture</button>
     <button class="view-btn" data-view="monitoring">Monitoring</button>
+    <button class="view-btn" data-view="gpu">GPU</button>
     <button class="view-btn" data-view="ports">Ports</button>
     <button class="view-btn" data-view="workspaces">Workspaces</button>
     <button class="view-btn" data-view="operations">Operations</button>
@@ -25,6 +26,7 @@
   </nav>
   <div class="top-actions">
     <span id="global-action-status" class="action-status hidden"></span>
+    <button class="btn" id="btn-build-all" title="Build all projects (dependency order, full reactor)">Build All</button>
     <button class="btn" id="btn-launch-all" title="Launch all projects (dependency order)">Launch All</button>
     <button class="btn" id="btn-stop-all" title="Stop all running projects">Stop All</button>
     <button class="btn" id="btn-theme" title="Toggle light/dark theme">Theme</button>
@@ -138,6 +140,53 @@
     </div>
   </section>
 
+  <!-- ============================ GPU ============================ -->
+  <section id="view-gpu" class="view">
+    <div class="panel">
+      <div class="panel-title">GPU resources <span class="muted" id="gpu-summary"></span>
+        <span class="spacer"></span>
+        <button class="btn btn-sm" id="btn-gpu-refresh">Refresh</button>
+        <button class="btn btn-sm" id="btn-gpu-release" title="Unload idle managed models and verify VRAM recovery">Release safely releasable</button>
+      </div>
+      <div class="metric-grid" id="gpu-devices"></div>
+      <div id="gpu-warnings" class="muted" style="margin-top:8px"></div>
+    </div>
+    <div class="panel">
+      <div class="panel-title">GPU processes <span class="muted" id="gpu-process-count"></span></div>
+      <div id="gpu-processes"></div>
+    </div>
+    <div class="panel">
+      <div class="panel-title">Loaded LLMs <span class="muted" id="gpu-model-count"></span>
+        <span class="spacer"></span>
+        <button class="btn btn-sm btn-danger" id="btn-gpu-unload-all">Unload all managed LLMs</button>
+      </div>
+      <div id="gpu-models"></div>
+    </div>
+    <div class="panel">
+      <div class="panel-title">VRAM release verification</div>
+      <div id="gpu-verification"></div>
+    </div>
+    <div class="panel">
+      <div class="panel-title">VRAM reservations</div>
+      <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:8px">
+        <select id="gpu-res-gpu" title="GPU"></select>
+        <input id="gpu-res-mb" type="number" min="1" placeholder="MB" style="width:100px">
+        <input id="gpu-res-ttl" type="number" min="1" placeholder="TTL min" value="60" style="width:110px">
+        <input id="gpu-res-note" type="text" placeholder="Note" style="width:200px">
+        <button class="btn btn-sm" id="btn-gpu-reserve">Reserve</button>
+        <span class="muted" id="gpu-res-status"></span>
+      </div>
+      <div id="gpu-reservations"></div>
+    </div>
+    <div class="panel">
+      <div class="panel-title">GPU diagnostics
+        <span class="spacer"></span>
+        <button class="btn btn-sm" id="btn-gpu-diag">Refresh diagnostics</button>
+      </div>
+      <div id="gpu-diag"><p class="muted">Press “Refresh diagnostics” to inspect GPU capabilities and unmanaged consumers.</p></div>
+    </div>
+  </section>
+
   <!-- ============================ PORTS ============================ -->
   <section id="view-ports" class="view">
     <div class="panel">
@@ -247,6 +296,6 @@
 
 <script src="graph.js"></script>
 <script src="charts.js"></script>
-<script src="app.js?v=20261130-ui13"></script>
+<script src="app.js?v=20261204-gpu1"></script>
 </body>
 </html>

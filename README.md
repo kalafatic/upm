@@ -17,6 +17,11 @@ from one simple dashboard.
 - **Live system monitoring** — CPU (per-core), RAM, NVIDIA GPU/VRAM/temperature/
   power, network, per-process metrics, historical charts, local LLM monitoring
   (ENR runtime and Ollama, model inventory, sessions, token throughput).
+- **GPU / VRAM management** — independent UPM implementation: GPU and per-process
+  VRAM inventory, ENR and Ollama model unloading, verified physical VRAM recovery
+  (before/after `nvidia-smi`), safe release of idle models, unmanaged-process
+  reporting (never terminated) and TTL VRAM reservations. See
+  [docs/UPM_GPU_MANAGEMENT.md](docs/UPM_GPU_MANAGEMENT.md).
 - **Multiple workspaces, profiles, export/import** with path remapping, backups,
   WYSIWYG dashboard, light professional theme by default (dark optional).
 

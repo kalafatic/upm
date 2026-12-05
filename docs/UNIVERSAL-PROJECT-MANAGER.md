@@ -297,6 +297,29 @@ Sampling interval and history retention are configurable
 (Settings → Monitoring / `/api/metrics/config`); history buffers are
 bounded. GPU queries run at the sampling interval, never per refresh.
 
+## 15. GPU / VRAM management
+
+The **GPU** view is a UPM-owned management surface (independent from Forge):
+
+- Device inventory from `nvidia-smi` (model, total/used/free VRAM, GPU and
+  memory utilization, temperature, power, driver, CUDA version).
+- GPU compute processes with pid, executable, per-process VRAM and ownership
+  (managed project, external runtime, Ollama, unmanaged). Unmanaged processes
+  are reported and **never terminated**.
+- Loaded LLMs from ENR (`/api/v1` or `/enr/v1`) and Ollama (`/api`), with
+  per-model size and VRAM where the runtime reports it.
+- Selective and full unloading of managed models, with confirmation.
+- Release verification: forced `nvidia-smi` snapshots before and after, then
+  `recovered = beforeUsed − afterUsed`; requested, accepted, unloaded and
+  physically recovered are reported separately, together with remaining
+  consumers and failed releases.
+- TTL VRAM reservations with availability assessment and persistence.
+- Global cancellable operations (`gpuUnload`, `gpuUnloadAll`, `gpuRelease`)
+  in the existing operations engine, with full logs and history.
+
+See [UPM_GPU_MANAGEMENT.md](UPM_GPU_MANAGEMENT.md) for the architecture,
+API, safety model and hardware validation.
+
 The Universal Project Manager remains an observer and administrator — no
 second session manager, no duplicated orchestration logic, no fabricated
 telemetry.

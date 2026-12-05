@@ -40,6 +40,7 @@ public final class Server {
     private final Metrics metrics;
     private final WsStore store;
     private final Scanner scanner;
+    private final Gpu gpu;
 
     private HttpServer http;
     private final CopyOnWriteArrayList<SseClient> sseClients = new CopyOnWriteArrayList<>();
@@ -83,7 +84,7 @@ public final class Server {
     }
 
     public Server(App app, State state, Ops ops, Proc proc, Diag diag,
-            EnrProxy enr, Dash dash, Metrics metrics, WsStore store) {
+            EnrProxy enr, Dash dash, Metrics metrics, WsStore store, Gpu gpu) {
         this.app = app;
         this.state = state;
         this.ops = ops;
@@ -93,6 +94,7 @@ public final class Server {
         this.dash = dash;
         this.metrics = metrics;
         this.store = store;
+        this.gpu = gpu;
         this.scanner = new Scanner(store, Main.currentConfig.workspaceId);
     }
 
@@ -429,6 +431,10 @@ public final class Server {
                 metricsHistoryRoute(ex);
             } else if ("/api/metrics/config".equals(path)) {
                 metricsConfigRoute(ex, method);
+            } else if ("/api/gpu".equals(path)) {
+                gpuRoute(ex, method, "");
+            } else if (path.startsWith("/api/gpu/")) {
+                gpuRoute(ex, method, path.substring("/api/gpu/".length()));
             } else if ("/api/llm".equals(path)) {
                 json(ex, 200, llmJson());
             } else if ("/api/tools".equals(path)) {
@@ -1764,7 +1770,8 @@ public final class Server {
                         "exportAll", "buildP2Repository", "publishUpdateSite",
                         "validateUpdateRepository", "inspectVersions", "ftest")
                         .contains(type);
-                boolean validGlobal = List.of("launchAll", "stopAll", "restartAll").contains(type);
+                boolean validGlobal = List.of("launchAll", "stopAll", "restartAll",
+                        "buildAll", "gpuUnload", "gpuUnloadAll", "gpuRelease").contains(type);
                 boolean validGit = List.of("gitFetch", "gitPull", "gitPush", "gitCommit",
                         "checkUpdates", "updateAll").contains(type);
                 boolean validProfile = List.of("profileLaunch", "profileStop").contains(type);
@@ -2289,6 +2296,131 @@ public final class Server {
     }
 
     // ------------------------------------------------------------------ llm
+
+    // ---------------------------------------------------------------- gpu
+
+    private void gpuRoute(HttpExchange ex, String method, String rest) throws IOException {
+        if (gpu == null) {
+            json(ex, 503, err("GPU management is not available in this instance."));
+            return;
+        }
+        String[] seg = rest.isEmpty() ? new String[0] : rest.split("/");
+        try {
+            if (seg.length == 0) {
+                if (!"GET".equals(method)) {
+                    json(ex, 405, err("Method not allowed"));
+                    return;
+                }
+                String refresh = queryString(ex, "refresh");
+                json(ex, 200, gpu.status("1".equals(refresh) || "true".equalsIgnoreCase(refresh)));
+                return;
+            }
+            switch (seg[0]) {
+                case "devices" -> {
+                    if (!"GET".equals(method)) {
+                        json(ex, 405, err("Method not allowed"));
+                        return;
+                    }
+                    List<Map<String, Object>> devices = new ArrayList<>();
+                    for (Gpu.Device d : gpu.snapshot(false).devices()) {
+                        devices.add(d.toMap());
+                    }
+                    json(ex, 200, Map.of("devices", devices));
+                }
+                case "processes" -> {
+                    if (!"GET".equals(method)) {
+                        json(ex, 405, err("Method not allowed"));
+                        return;
+                    }
+                    List<Map<String, Object>> procs = new ArrayList<>();
+                    for (Gpu.Proc p : gpu.snapshot(false).processes()) {
+                        procs.add(p.toMap());
+                    }
+                    json(ex, 200, Map.of("processes", procs));
+                }
+                case "models" -> {
+                    if (!"GET".equals(method)) {
+                        json(ex, 405, err("Method not allowed"));
+                        return;
+                    }
+                    List<Map<String, Object>> models = new ArrayList<>();
+                    for (Gpu.LoadedModel lm : gpu.loadedModels()) {
+                        models.add(lm.toMap());
+                    }
+                    json(ex, 200, Map.of("models", models));
+                }
+                case "diagnostics" -> {
+                    if (!"GET".equals(method)) {
+                        json(ex, 405, err("Method not allowed"));
+                        return;
+                    }
+                    json(ex, 200, gpu.diagnostics());
+                }
+                case "reservations" -> gpuReservationsRoute(ex, method, seg);
+                default -> json(ex, 404, err("Unknown GPU path: " + rest));
+            }
+        } catch (RuntimeException e) {
+            json(ex, 500, err("GPU operation failed: " + e.getMessage()));
+        }
+    }
+
+    private void gpuReservationsRoute(HttpExchange ex, String method, String[] seg)
+            throws IOException {
+        if (seg.length == 1 && "GET".equals(method)) {
+            json(ex, 200, Map.of("reservations", gpu.reservationList()));
+            return;
+        }
+        if (seg.length == 1 && "POST".equals(method)) {
+            Map<String, Object> body = readBody(ex);
+            String gpuId = Json.str(body, "gpu", "");
+            long bytes = Json.longVal(body, "bytes", 0);
+            long mb = Json.longVal(body, "mb", 0);
+            if (bytes <= 0 && mb > 0) {
+                bytes = mb * 1024L * 1024L;
+            }
+            Map<String, Object> result = gpu.reserve(gpuId, bytes,
+                    Json.str(body, "owner", "api"), Json.str(body, "note", ""),
+                    Json.integer(body, "ttlSeconds", 3600));
+            if (result.get("error") != null) {
+                json(ex, 409, result);
+            } else {
+                json(ex, 200, result);
+            }
+            return;
+        }
+        if (seg.length == 2 && "DELETE".equals(method)) {
+            boolean removed = gpu.cancelReservation(seg[1]);
+            if (removed) {
+                json(ex, 200, Map.of("ok", true, "id", seg[1]));
+            } else {
+                json(ex, 404, err("Unknown reservation: " + seg[1]));
+            }
+            return;
+        }
+        if (seg.length == 2 && "POST".equals(method)) {
+            boolean removed = gpu.cancelReservation(seg[1]);
+            if (removed) {
+                json(ex, 200, Map.of("ok", true, "id", seg[1]));
+            } else {
+                json(ex, 404, err("Unknown reservation: " + seg[1]));
+            }
+            return;
+        }
+        json(ex, 405, err("Method not allowed"));
+    }
+
+    private static String queryString(HttpExchange ex, String key) {
+        String query = ex.getRequestURI().getQuery();
+        if (query == null) {
+            return null;
+        }
+        for (String kv : query.split("&")) {
+            if (kv.startsWith(key + "=")) {
+                return kv.substring(key.length() + 1);
+            }
+        }
+        return null;
+    }
 
     private Map<String, Object> llmJson() {
         Map<String, Object> m = new LinkedHashMap<>();

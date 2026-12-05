@@ -21,6 +21,16 @@ public final class Metrics {
 
     private volatile int intervalMs = DEFAULT_INTERVAL_MS;
     private volatile int historyPoints = DEFAULT_HISTORY_POINTS;
+    private final Gpu gpuSource;
+
+    public Metrics() {
+        this(null);
+    }
+
+    /** @param gpuSource authoritative GPU inventory; may be null in unit tests. */
+    public Metrics(Gpu gpuSource) {
+        this.gpuSource = gpuSource;
+    }
 
     // CPU
     private long lastCpuIdle = -1;
@@ -394,36 +404,28 @@ public final class Metrics {
 
     // ------------------------------------------------------------------ gpu
 
+    /**
+     * Lightweight GPU list for the monitoring sampler. The authoritative
+     * inventory lives in {@link Gpu}; this method maps it to the historic
+     * field names used by charts, widgets and the architecture graph.
+     */
     public synchronized List<Map<String, Object>> gpu() {
         List<Map<String, Object>> out = new ArrayList<>();
-        try {
-            Process p = new ProcessBuilder("nvidia-smi",
-                    "--query-gpu=index,name,utilization.gpu,memory.total,memory.used,memory.free,temperature.gpu,power.draw,driver_version",
-                    "--format=csv,noheader,nounits").redirectErrorStream(true).start();
-            String text = new String(p.getInputStream().readAllBytes());
-            if (p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0) {
-                for (String line : text.split("\n")) {
-                    String[] f = line.strip().split(",\\s*");
-                    if (f.length < 9) {
-                        continue;
-                    }
-                    Map<String, Object> m = new LinkedHashMap<>();
-                    m.put("index", f[0]);
-                    m.put("name", f[1]);
-                    m.put("utilPercent", f[2].trim());
-                    m.put("memTotalMb", f[3].trim());
-                    m.put("memUsedMb", f[4].trim());
-                    m.put("memFreeMb", f[5].trim());
-                    m.put("temperature", f[6].trim());
-                    m.put("powerW", f[7].trim());
-                    m.put("driver", f[8].trim());
-                    out.add(m);
-                }
-            } else {
-                p.destroyForcibly();
-            }
-        } catch (Exception ignored) {
-            // no GPU data available
+        if (gpuSource == null) {
+            return out;
+        }
+        for (Gpu.Device d : gpuSource.snapshot(false).devices()) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("index", String.valueOf(d.index()));
+            m.put("name", d.name());
+            m.put("utilPercent", String.valueOf(d.utilPercent()));
+            m.put("memTotalMb", String.valueOf(d.totalBytes() / (1024L * 1024L)));
+            m.put("memUsedMb", String.valueOf(d.usedBytes() / (1024L * 1024L)));
+            m.put("memFreeMb", String.valueOf(d.freeBytes() / (1024L * 1024L)));
+            m.put("temperature", String.valueOf(d.temperatureC()));
+            m.put("powerW", String.valueOf(d.powerW()));
+            m.put("driver", d.driver());
+            out.add(m);
         }
         return out;
     }
@@ -431,28 +433,17 @@ public final class Metrics {
     /** Compute processes using the GPU (nvidia-smi --query-compute-apps). */
     public List<Map<String, Object>> gpuProcesses() {
         List<Map<String, Object>> out = new ArrayList<>();
-        try {
-            Process p = new ProcessBuilder("nvidia-smi",
-                    "--query-compute-apps=pid,process_name,used_memory",
-                    "--format=csv,noheader,nounits").redirectErrorStream(true).start();
-            String text = new String(p.getInputStream().readAllBytes());
-            if (p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0) {
-                for (String line : text.split("\n")) {
-                    String[] f = line.strip().split(",\\s*");
-                    if (f.length < 3) {
-                        continue;
-                    }
-                    Map<String, Object> m = new LinkedHashMap<>();
-                    m.put("pid", f[0].trim());
-                    m.put("processName", f[1].trim());
-                    m.put("usedMemoryMb", f[2].trim());
-                    out.add(m);
-                }
-            } else {
-                p.destroyForcibly();
-            }
-        } catch (Exception ignored) {
-            // unavailable
+        if (gpuSource == null) {
+            return out;
+        }
+        for (Gpu.Proc p : gpuSource.snapshot(false).processes()) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("pid", String.valueOf(p.pid()));
+            m.put("processName", p.name());
+            m.put("usedMemoryMb", String.valueOf(p.usedBytes() / (1024L * 1024L)));
+            m.put("owner", p.owner());
+            m.put("releasable", p.releasable());
+            out.add(m);
         }
         return out;
     }

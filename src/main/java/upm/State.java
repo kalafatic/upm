@@ -302,8 +302,14 @@ public final class State {
                 ps.externalDetail = Json.str(m, "externalDetail", "");
                 projects.put(id, ps);
             }
+            long maxOpId = 0;
             for (Map<String, Object> m : Json.objList(root, "history")) {
-                Op op = new Op(Json.longVal(m, "id", opCounter.getAndIncrement()),
+                long loadedId = Json.longVal(m, "id", -1);
+                if (loadedId < 0) {
+                    loadedId = opCounter.getAndIncrement();
+                }
+                maxOpId = Math.max(maxOpId, loadedId);
+                Op op = new Op(loadedId,
                         Json.str(m, "project", ""), Json.str(m, "type", "build"), Json.str(m, "mode", ""));
                 op.endMs = Json.longVal(m, "endMs", -1);
                 op.status = Json.str(m, "status", "INTERRUPTED");
@@ -317,6 +323,10 @@ public final class State {
                 op.testsSkipped = (int) Json.longVal(m, "testsSkipped", -1);
                 op.suite = Json.str(m, "suite", "");
                 history.add(op);
+            }
+            // Never reuse an operation id: log files and history are keyed by id.
+            if (maxOpId > 0) {
+                opCounter.set(Math.max(opCounter.get(), maxOpId + 1));
             }
             for (Map<String, Object> m : Json.objList(root, "notifications")) {
                 Notification n = new Notification(
