@@ -43,8 +43,8 @@ UniversalProjectManager/
 
 ## 2. User interface
 
-Minimal navigation: **Dashboard · Projects · Workspaces · Operations ·
-Settings**.
+Navigation: **Dashboard · Projects · Architecture · Monitoring · GPU ·
+Ports · Workspaces · Operations · Settings**.
 
 - **Dashboard** — compact project table (name, type, git branch + clean/dirty
   state, build, tests, runtime, last operation, warnings) with small actions
@@ -63,6 +63,11 @@ Settings**.
   backup/restore, archive/delete — repositories are never deleted), and
   **profiles** (project selection, startup order, dependency-aware launch,
   stop order).
+- **Ports** — expected-service inventory with status, protocol, process,
+  PID, binding and last check; **Open ↗** on every row opens
+  `http://localhost:<port>` in a new tab (HTTPS when the service protocol is
+  HTTPS; a specific non-loopback binding is preserved). Re-check, inspect and
+  protected kill actions remain in the context menu.
 - **Operations** — live operations with phase, module/test progress, live
   logs, cancel, error details and full history.
 - **Settings** — General (theme, default workspace), Paths, Runtime (host,

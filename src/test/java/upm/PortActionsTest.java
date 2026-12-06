@@ -40,14 +40,14 @@ class PortActionsTest {
 
     @Test
     void browserUrl_http_fromInventory() {
-        assertEquals("http://127.0.0.1:28080", Ports.browserUrl(28080)); // EVO HTTP
+        assertEquals("http://localhost:28080", Ports.browserUrl(28080)); // EVO HTTP
     }
 
     @Test
     void browserUrl_https_fromEntry() {
         Ports.Entry e = new Ports.Entry("X", 8443, "HTTPS", "d", "HTTPS",
                 "implemented", "127.0.0.1", "x");
-        assertEquals("https://127.0.0.1:8443", Ports.browserUrl(e));
+        assertEquals("https://localhost:8443", Ports.browserUrl(e));
     }
 
     @Test
@@ -61,11 +61,13 @@ class PortActionsTest {
 
     @Test
     void normalizeHost_mapsWildcardsToLoopback() {
-        assertEquals("127.0.0.1", Ports.normalizeHost("0.0.0.0"));
-        assertEquals("127.0.0.1", Ports.normalizeHost("::"));
-        assertEquals("127.0.0.1", Ports.normalizeHost("0:0:0:0:0:0:0:0"));
-        assertEquals("127.0.0.1", Ports.normalizeHost(""));
-        assertEquals("127.0.0.1", Ports.normalizeHost(null));
+        assertEquals("localhost", Ports.normalizeHost("0.0.0.0"));
+        assertEquals("localhost", Ports.normalizeHost("::"));
+        assertEquals("localhost", Ports.normalizeHost("0:0:0:0:0:0:0:0"));
+        assertEquals("localhost", Ports.normalizeHost("127.0.0.1"));
+        assertEquals("localhost", Ports.normalizeHost("::1"));
+        assertEquals("localhost", Ports.normalizeHost(""));
+        assertEquals("localhost", Ports.normalizeHost(null));
         assertEquals("192.168.1.5", Ports.normalizeHost("192.168.1.5"));
     }
 

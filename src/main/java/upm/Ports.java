@@ -611,18 +611,23 @@ public final class Ports {
         return null;
     }
 
-    /** Normalizes a binding address to a URL host (wildcards → loopback). */
+    /**
+     * Normalizes a binding address to a browser URL host. Wildcards and
+     * loopback addresses map to {@code localhost} (the UPM default); a
+     * specific non-loopback binding is preserved.
+     */
     static String normalizeHost(String host) {
         if (host == null || host.isBlank()) {
-            return "127.0.0.1";
+            return "localhost";
         }
         String h = host.trim();
         if (h.startsWith("[")) {
-            return h;
+            return "[::1]".equals(h) ? "localhost" : h;
         }
         if ("0.0.0.0".equals(h) || "*".equals(h) || "::".equals(h)
-                || "0:0:0:0:0:0:0:0".equals(h)) {
-            return "127.0.0.1";
+                || "0:0:0:0:0:0:0:0".equals(h) || "127.0.0.1".equals(h)
+                || "::1".equals(h)) {
+            return "localhost";
         }
         if (h.contains(":") && !h.contains(".")) {
             return "[" + h + "]";

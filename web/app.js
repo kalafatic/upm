@@ -4029,7 +4029,7 @@ function renderPortsTable() {
     th("Status", "status", "Click to sort by status") +
     "<th>Process</th><th>PID</th><th>Binding</th>" +
     th("Last checked", "lastChecked", "Click to sort by last check time") +
-    "<th></th></tr></thead>";
+    "<th>Open</th></tr></thead>";
   const tb = document.createElement("tbody");
   let lastApp = "";
   for (const e of sorted) {
@@ -4066,7 +4066,8 @@ function renderPortsTable() {
         ? "Configured binding address (port free)" : "Listening address of the socket") + '">' +
       esc(e.binding || "—") + "</td>" +
       '<td class="mono" title="' + esc(e.detail || "") + '">' + fmtTime(e.lastChecked) + "</td>" +
-      '<td><button class="btn btn-sm" data-port-refresh="' + e.port + '" title="Re-check port ' + e.port + ' now">↻</button></td>';
+      '<td class="pm-actions">' + portOpenLink(e) +
+      '<button class="btn btn-sm" data-port-refresh="' + e.port + '" title="Re-check port ' + e.port + ' now">↻</button></td>';
     tb.appendChild(tr);
   }
   t.appendChild(tb);
@@ -4109,17 +4110,45 @@ function portRowFromEvent(ev) {
   return portEntry(Number(tr.dataset.port));
 }
 
+/**
+ * URL used by the visible "Open" link and endpoint helpers.
+ * Loopback bindings (and wildcards) map to `localhost` by default; a specific
+ * non-loopback binding is preserved so LAN-only services still work.
+ */
+function portBrowserUrl(e) {
+  const proto = (e.protocol || "").toLowerCase();
+  const scheme = proto === "https" ? "https" : "http";
+  return scheme + "://" + portUrlHost(e.binding) + ":" + e.port;
+}
+
+function portUrlHost(binding) {
+  let host = (binding || "").trim();
+  if (host.startsWith("[")) return host === "[::1]" ? "localhost" : host;
+  if (!host || host === "0.0.0.0" || host === "*" || host === "::"
+      || host === "0:0:0:0:0:0:0:0" || host === "127.0.0.1" || host === "::1") {
+    return "localhost";
+  }
+  if (host.includes(":") && !host.includes(".")) return "[" + host + "]";
+  return host;
+}
+
+/** HTTP(S) endpoint for the context menu / copy actions (null for TCP/WS). */
 function portEndpointUrl(e) {
   const p = (e.protocol || "").toLowerCase();
-  const scheme = p === "https" ? "https" : p === "http" ? "http" : null;
-  if (!scheme) return null;
-  let host = (e.binding || "127.0.0.1").trim();
-  if (!host || host === "0.0.0.0" || host === "*" || host === "::" || host === "0:0:0:0:0:0:0:0") {
-    host = "127.0.0.1";
-  } else if (host.includes(":") && !host.includes(".")) {
-    host = "[" + host + "]";
+  if (p !== "http" && p !== "https") return null;
+  return portBrowserUrl(e);
+}
+
+function portOpenLink(e) {
+  const url = portBrowserUrl(e);
+  const p = (e.protocol || "HTTP").toUpperCase();
+  let note = p === "HTTP" || p === "HTTPS" ? ""
+    : " (protocol " + p + " — the browser will attempt HTTP)";
+  if (e.status === "READY") {
+    note += " (port is not currently listening)";
   }
-  return scheme + "://" + host + ":" + e.port;
+  return '<a class="btn btn-sm port-open" href="' + esc(url) + '" target="_blank" rel="noopener"'
+    + ' title="Open ' + esc(url) + ' in a new tab' + esc(note) + '">Open ↗</a>';
 }
 
 async function openPortInBrowser(port) {

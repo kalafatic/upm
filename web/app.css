@@ -489,6 +489,10 @@ textarea { font-family: var(--mono); }
 .tbl tr.pm-dim td.pm-purpose { font-style: italic; }
 .tbl td.pm-purpose { min-width: 260px; max-width: 420px; }
 .tbl td.pm-proc { max-width: 260px; word-break: break-all; }
+.tbl td.pm-actions { white-space: nowrap; }
+a.btn { text-decoration: none; display: inline-block; }
+a.port-open { color: var(--accent); border-color: var(--border-strong); }
+a.port-open:hover { border-color: var(--accent); color: var(--accent); }
 .pm-kind-historical { color: var(--warn); border-color: var(--warn); }
 .pm-kind-proposed { color: var(--info); border-color: var(--info); }
 
