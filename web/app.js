@@ -602,11 +602,15 @@ function renderProjectTable() {
       "<td>" + (warnings.length ? '<span class="warn-text" title="' + esc(warnings.join("\n")) + '">⚠ ' + warnings.length + "</span>" : '<span class="muted">—</span>') + "</td>" +
       '<td><button class="btn btn-sm" data-open-project="' + p.id + '">Open</button> ' +
       '<button class="btn btn-sm" data-act="build" data-p="' + p.id + '">Build</button> ' +
-      '<button class="btn btn-sm" data-act="run" data-p="' + p.id + '">Run</button> ' +
+      (runtimeActive(p)
+        ? '<button class="btn btn-sm" data-act="rebuild" data-p="' + p.id + '">Rebuild</button> ' +
+          '<button class="btn btn-sm" data-act="restart" data-p="' + p.id + '">Restart</button> '
+        : "") +
       '<button class="btn btn-sm" data-act="ftest" data-p="' + p.id + '">Test</button> ' +
-      (p.runtimeState !== "STOPPED" && p.runtimeState !== "FAILED"
-        ? '<button class="btn btn-sm btn-danger" data-act="stop" data-p="' + p.id + '">Stop</button>'
-        : "") + "</td>";
+      (p.runtimeState === "STOPPING" ? ""
+        : runtimeActive(p)
+          ? '<button class="btn btn-sm btn-danger" data-act="stop" data-p="' + p.id + '">Stop</button>'
+          : '<button class="btn btn-sm" data-act="run" data-p="' + p.id + '">Start</button>') + "</td>";
     tr.dataset.openProject = p.id;
     tb.appendChild(tr);
   }
@@ -1211,15 +1215,166 @@ function renderProjects() {
   }
 }
 
+const RUNTIME_ACTIVE = new Set(["STARTING", "RUNNING", "READY", "EXTERNAL"]);
+
+function runtimeActive(p) {
+  return !!p && RUNTIME_ACTIVE.has(p.runtimeState);
+}
+
+/** Launch configuration used for start/restart: current, then default, then first. */
+function currentLaunchConfigId(p) {
+  const lcs = (p && p.launchConfigs) || [];
+  if (p && p.launchConfig && lcs.some((l) => l.id === p.launchConfig)) {
+    return p.launchConfig;
+  }
+  const def = lcs.find((l) => l.default);
+  if (def) return def.id;
+  return lcs.length ? lcs[0].id : null;
+}
+
+async function awaitOpTerminal(opId) {
+  // Generous cap: 4 hours at 700 ms (long Tycho/Maven builds are supported).
+  for (let i = 0; i < 20500; i++) {
+    await sleep(700);
+    const op = await api("/api/ops/" + opId);
+    if (OP_TERMINAL.has(op.status)) return op;
+  }
+  throw new Error("Operation #" + opId + " did not finish within 4 hours");
+}
+
+/** Submit with a short retry while the previous operation releases its lock. */
+async function startOpResilient(type, projectId, mode, extra) {
+  let last = null;
+  for (let i = 0; i < 6; i++) {
+    try {
+      return await startOp(type, projectId, mode, extra);
+    } catch (e) {
+      last = e;
+      if (!/active operation/i.test(e.message)) throw e;
+      await sleep(400);
+    }
+  }
+  throw last;
+}
+
+function rebuildFeedback(p, status, tone, detail, opId) {
+  setActionFeedback(p.id, { type: "rebuild", label: "Rebuild", status, tone,
+    busy: !OP_TERMINAL.has(status), opId, detail });
+  renderIfVisible();
+}
+
+function rebuildFailed(p, step, message) {
+  const msg = shortText(message || (step + " failed"), 300);
+  setActionFeedback(p.id, { type: "rebuild", label: "Rebuild",
+    status: step.toUpperCase() + " FAILED", tone: "err", busy: false, detail: msg });
+  toast("error", p.name, "Rebuild failed at " + step, msg);
+  renderIfVisible();
+}
+
+/**
+ * Stop (when running), build, then start again with the same launch
+ * configuration. Used when a clean build is required while the runtime is
+ * active; UPM refuses to build over a live runtime.
+ */
+async function rebuildProject(p, lcId) {
+  const active = runtimeActive(p);
+  try {
+    if (active) {
+      rebuildFeedback(p, "STOPPING", "warn", "Stopping " + p.id + "…");
+      const s = await startOpResilient("stop", p.id);
+      const so = await awaitOpTerminal(s.opId);
+      if (so.status !== "SUCCEEDED") {
+        rebuildFailed(p, "stop", so.error || so.summary);
+        return;
+      }
+      await refreshState();
+    }
+    rebuildFeedback(p, "BUILDING", "warn", "Building " + p.id + "…");
+    const b = await startOpResilient("build", p.id);
+    const bo = await awaitOpTerminal(b.opId);
+    if (bo.status !== "SUCCEEDED") {
+      rebuildFailed(p, "build", bo.error || bo.summary);
+      return;
+    }
+    if (active && lcId) {
+      rebuildFeedback(p, "STARTING", "warn", "Build succeeded; starting " + lcId + "…");
+      const r = await startOpResilient("run", p.id, lcId);
+      const ro = await awaitOpTerminal(r.opId);
+      if (ro.status !== "SUCCEEDED") {
+        rebuildFailed(p, "start", ro.error || ro.summary);
+        return;
+      }
+    }
+    const detail = active && lcId
+      ? "Stopped, built and started " + lcId + " again."
+      : "Build completed.";
+    setActionFeedback(p.id, { type: "rebuild", label: "Rebuild", status: "REBUILD OK",
+      tone: "ok", busy: false, detail });
+    toast("success", p.name, "Rebuild completed", detail);
+    renderIfVisible();
+  } catch (e) {
+    rebuildFailed(p, "rebuild", e.message);
+  } finally {
+    await refreshState();
+  }
+}
+
+function confirmRebuild(p) {
+  const lcId = currentLaunchConfigId(p);
+  const active = runtimeActive(p);
+  if (active && !lcId) {
+    toast("error", p.id, "No launch configuration to restart after the build.");
+    return;
+  }
+  confirmDialog("Rebuild " + p.id,
+    (active
+      ? "Stop the running runtime, build the project, then start <b>" + esc(lcId) +
+        "</b> again?"
+      : "Run the project build now?") +
+    "<br><br>A failed build leaves the runtime stopped; progress is visible in Operations.",
+    () => rebuildProject(p, lcId));
+}
+
 function projectActions(p) {
   const d = el("div", "row");
-  const busy = isActionBusy(actionFeedbackFor(p.id));
+  const fb = actionFeedbackFor(p.id);
+  const busy = isActionBusy(fb);
+  const stopping = p.runtimeState === "STOPPING";
+  const active = runtimeActive(p);
+  const lcId = currentLaunchConfigId(p);
+
+  const start = el("button", "btn", "Start");
+  start.disabled = busy || stopping || !lcId || active;
+  start.title = lcId ? "Start " + lcId : "No launch configuration defined";
+  start.onclick = () => runOpWithFeedback("run", p.id, lcId);
+
+  const stop = el("button", "btn btn-danger", "Stop");
+  stop.disabled = busy || stopping || !active;
+  stop.title = active ? "Stop the running runtime" : "Runtime is not running";
+  stop.onclick = () => runOpWithFeedback("stop", p.id);
+
+  const restart = el("button", "btn", "Restart");
+  restart.disabled = busy || stopping || !active || !lcId;
+  restart.title = "Stop and start " + (lcId || "the runtime") + " again";
+  restart.onclick = () => runOpWithFeedback("restart", p.id, lcId);
+
+  const rebuild = el("button", "btn", "Rebuild");
+  rebuild.disabled = busy || stopping || !active;
+  rebuild.title = "Stop → build → start (" + (lcId || "current configuration") + ")";
+  rebuild.onclick = () => confirmRebuild(p);
+  rebuild.classList.toggle("hidden", !active);
+
   const build = el("button", "btn", "Build");
   build.disabled = busy;
+  build.title = active
+    ? "A clean build is refused while the runtime is active — use Rebuild"
+    : "Build the project";
   build.onclick = () => runOpWithFeedback("build", p.id);
+
   const test = el("button", "btn", "Test");
   test.disabled = busy;
   test.onclick = () => runOpWithFeedback("test", p.id);
+
   const hasExport = (p.operations || []).includes("exportProduct");
   let exportBtn = null;
   if (hasExport) {
@@ -1236,7 +1391,8 @@ function projectActions(p) {
   const dup = el("button", "btn", "Duplicate");
   dup.onclick = () => openDuplicateProject(p.id);
   const more = el("button", "btn", "More ▾");
-  d.append(...[build, test, exportBtn, check, edit, dup, more].filter(Boolean));
+  d.append(...[start, stop, restart, rebuild, build, test, exportBtn, check, edit, dup, more]
+    .filter(Boolean));
   const menu = buildContextMenu(more, p);
   return d;
 }
@@ -1245,6 +1401,20 @@ function buildContextMenu(anchor, p) {
   const menu = el("div", "ctx-menu hidden");
   menu.style.cssText = "position:absolute;z-index:400;background:var(--panel2);border:1px solid var(--border);border-radius:6px;padding:4px;min-width:220px";
   const items = [];
+  const active = runtimeActive(p);
+  const lcId = currentLaunchConfigId(p);
+  if (!active) {
+    if (lcId) {
+      items.push(["Start (" + lcId + ")", () => runOpWithFeedback("run", p.id, lcId)]);
+    }
+  } else {
+    if (lcId) {
+      items.push(["Rebuild (stop → build → start)", () => confirmRebuild(p)]);
+      items.push(["Restart (" + lcId + ")",
+        () => runOpWithFeedback("restart", p.id, lcId)]);
+    }
+    items.push(["Stop", () => runOpWithFeedback("stop", p.id)]);
+  }
   if (p.operations && p.operations.length) {
     for (const op of p.operations) {
       items.push([opLabel(op), () => runOpWithFeedback(op, p.id)]);
@@ -3106,10 +3276,20 @@ document.addEventListener("click", (e) => {
     const lc = act.dataset.lc;
     if (a === "build") runOpWithFeedback("build", p);
     else if (a === "stop") runOpWithFeedback("stop", p);
-    else if (a === "run") {
+    else if (a === "restart") {
       const pj = project(p);
-      const def = pj && pj.launchConfigs && pj.launchConfigs.find((l) => l.default);
-      const lcId = def ? def.id : (pj && pj.launchConfigs && pj.launchConfigs.length ? pj.launchConfigs[0].id : null);
+      const lcId = currentLaunchConfigId(pj);
+      if (!lcId) {
+        toast("error", p, "No launch configuration defined");
+        return;
+      }
+      runOpWithFeedback("restart", p, lcId);
+    } else if (a === "rebuild") {
+      const pj = project(p);
+      if (pj) confirmRebuild(pj);
+    } else if (a === "run") {
+      const pj = project(p);
+      const lcId = currentLaunchConfigId(pj);
       if (!lcId) {
         toast("error", p, "No launch configuration defined");
         return;
@@ -3152,6 +3332,11 @@ $("#btn-gpu-reserve").onclick = () => gpuReserve();
 $("#btn-gpu-diag").onclick = () => loadGpuDiagnostics();
 $("#btn-build-all").onclick = () => runOpWithFeedback("buildAll", "workspace", null, null, null, "workspace");
 $("#btn-launch-all").onclick = () => runOpWithFeedback("launchAll", "workspace", null, null, null, "workspace");
+$("#btn-restart-all").onclick = () => confirmDialog("Restart All",
+  "Stop and restart every <b>UPM-managed</b> running project with its recorded " +
+  "launch configuration?<br><br>Externally started services and stopped projects " +
+  "are left untouched.",
+  () => runOpWithFeedback("restartAll", "workspace", null, null, null, "workspace"));
 $("#btn-stop-all").onclick = () => confirmDialog("Stop All",
   "Stop every running project in this workspace?", () =>
   runOpWithFeedback("stopAll", "workspace", null, null, null, "workspace"));

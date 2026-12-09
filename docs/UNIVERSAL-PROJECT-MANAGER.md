@@ -125,6 +125,17 @@ reactor modules, surefire counters), logs and accurate results. Install
 means the project's own install mechanism (e.g. `mvn install` into the local
 repository) — never OS deployment.
 
+**Runtime actions** are available on every project (project Overview toolbar,
+dashboard row and More menu): **Start** (current/default launch
+configuration), **Stop**, **Restart** and — while a runtime is active —
+**Rebuild**. Rebuild performs stop → project build → start with the same
+configuration, so a clean build can be run while a service is up without
+building over live artifacts (UPM refuses plain Build on a running runtime).
+A failed build leaves the runtime stopped and reports it. The top bar also
+offers **Restart All**, which restarts only UPM-managed running projects with
+their recorded launch configurations; externally started services and stopped
+projects are left untouched.
+
 Launch management: multiple launch configurations per project (Eclipse
 product, Eclipse application, JAR, native, HTTP server, custom command),
 add/edit/duplicate/delete/default; per-config launcher, args, environment,

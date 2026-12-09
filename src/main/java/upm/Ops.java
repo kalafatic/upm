@@ -1545,23 +1545,61 @@ public final class Ops {
     }
 
     private void restartAll(State.Op op) {
-        stopAllPhase(op);
+        // Restart only UPM-managed projects that are actually running, with the
+        // launch configuration they were using. Externally started services are
+        // not UPM's to restart and are left untouched; stopped projects too.
+        Map<String, String> modes = new LinkedHashMap<>();
+        List<String> skipped = new ArrayList<>();
+        for (Config.Project p : Main.currentConfig.projects) {
+            State.ProjectState ps = state.stateFor(p.id);
+            if (ps.runtimeState.equals("EXTERNAL")) {
+                skipped.add(p.id);
+                continue;
+            }
+            if (ps.runtimeState.equals("STARTING") || ps.runtimeState.equals("RUNNING")
+                    || ps.runtimeState.equals("READY")) {
+                modes.put(p.id, ps.launchConfig);
+            }
+        }
+        String skippedNote = skipped.isEmpty() ? ""
+                : " (" + skipped.size() + " external service(s) left untouched)";
+        if (modes.isEmpty()) {
+            state.finishOp(op, "SUCCEEDED",
+                    "Restart All: no UPM-managed running projects." + skippedNote, null);
+            return;
+        }
+        stopProjects(op, new ArrayList<>(modes.keySet()));
         if (!op.status.equals("RUNNING")) {
             state.finishOp(op, "FAILED", "Restart All aborted: some projects could not be stopped.",
                     op.error);
             return;
         }
-        launchAllPhase(op);
+        launchAllPhase(op, modes);
         if (op.status.equals("RUNNING")) {
-            state.finishOp(op, "SUCCEEDED", "Restart All: all projects stopped and relaunched.", null);
+            state.finishOp(op, "SUCCEEDED", "Restart All: " + modes.size()
+                    + " managed project(s) restarted" + skippedNote + ".", null);
         }
     }
 
     private void stopAllPhase(State.Op op) {
+        List<String> ids = new ArrayList<>();
+        for (Config.Project p : Main.currentConfig.projects) {
+            ids.add(p.id);
+        }
+        stopProjects(op, ids);
+    }
+
+    /** Stops exactly the given projects (used by Restart All for its subset). */
+    private void stopProjects(State.Op op, List<String> ids) {
         List<String> results = new ArrayList<>();
         int ok = 0;
         int failed = 0;
-        for (Config.Project p : Main.currentConfig.projects) {
+        Config cfg = Main.currentConfig;
+        for (String id : ids) {
+            Config.Project p = cfg.project(id);
+            if (p == null) {
+                continue;
+            }
             State.ProjectState ps = state.stateFor(p.id);
             op.task = "Stopping " + p.id;
             if (ps.runtimeState.equals("STOPPED") || ps.runtimeState.equals("FAILED")) {
@@ -1587,12 +1625,24 @@ public final class Ops {
     }
 
     private void launchAllPhase(State.Op op) {
+        launchAllPhase(op, null);
+    }
+
+    /**
+     * @param modes when non-null, launch exactly these projects (restart of the
+     *              previously running set) with their recorded configuration.
+     */
+    private void launchAllPhase(State.Op op, Map<String, String> modes) {
         int done = 0;
         int failed = 0;
         List<String> results = new ArrayList<>();
         List<String> order = new ArrayList<>();
-        for (Config.Project p : Main.currentConfig.projects) {
-            order.add(p.id);
+        if (modes != null) {
+            order.addAll(modes.keySet());
+        } else {
+            for (Config.Project p : Main.currentConfig.projects) {
+                order.add(p.id);
+            }
         }
         for (String id : order) {
             Config.Project p = Main.currentConfig.project(id);
@@ -1604,7 +1654,10 @@ public final class Ops {
                 done++;
                 continue;
             }
-            Config.LaunchConfig lc = p.defaultLaunch();
+            Config.LaunchConfig lc = modes != null ? p.launch(modes.get(id)) : null;
+            if (lc == null) {
+                lc = p.defaultLaunch();
+            }
             if (lc == null) {
                 results.add(id + ": skipped (no launch configuration)");
                 continue;
