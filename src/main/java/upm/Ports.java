@@ -39,9 +39,17 @@ public final class Ports {
         public final String kind;
         public final String binding;
         public final String expectedProcess;
+        /** Browser target when this port is an API and the UI lives elsewhere. 0 = same port. */
+        public final int browserPort;
 
         Entry(String app, int port, String service, String description,
                 String protocol, String kind, String binding, String expectedProcess) {
+            this(app, port, service, description, protocol, kind, binding, expectedProcess, 0);
+        }
+
+        Entry(String app, int port, String service, String description,
+                String protocol, String kind, String binding, String expectedProcess,
+                int browserPort) {
             this.app = app;
             this.port = port;
             this.service = service;
@@ -50,6 +58,7 @@ public final class Ports {
             this.kind = kind;
             this.binding = binding;
             this.expectedProcess = expectedProcess;
+            this.browserPort = browserPort;
         }
     }
 
@@ -92,8 +101,9 @@ public final class Ports {
         l.add(new Entry("ENR", 28780, "HTTP Server",
                 "ENR (EVO Native Runtime) HTTP API — authoritative port 28780: "
                         + "model discovery, inference and orchestration under /api/v1, "
-                        + "/enr/v1, /v1 and /api.",
-                "HTTP", IMPLEMENTED, "127.0.0.1", "enr"));
+                        + "/enr/v1, /v1 and /api. The browser UI is the Web Control "
+                        + "Center on port 28880 (the Open link targets it).",
+                "HTTP", IMPLEMENTED, "127.0.0.1", "enr", 28880));
         l.add(new Entry("ENR_WEB", 28880, "HTTP Server",
                 "ENR Web Control Center — independent listener (authoritative 28880) "
                         + "serving the browser UI; communicates with the ENR API at 28780.",
@@ -254,6 +264,7 @@ public final class Ports {
         m.put("description", e.description);
         m.put("protocol", e.protocol);
         m.put("kind", e.kind);
+        m.put("browserPort", e.browserPort);
         m.put("lastChecked", now);
 
         List<Listener> bound = new ArrayList<>();
@@ -574,16 +585,23 @@ public final class Ports {
         return browserUrl(e);
     }
 
-    /** Returns the http(s) URL for an inventory entry, or null for non-HTTP(S). */
+    /**
+     * Returns the http(s) URL for an inventory entry, or null for non-HTTP(S).
+     * Entries that declare {@link Entry#browserPort} (e.g. the ENR API points at
+     * its Web Control Center) open the declared browser target instead.
+     */
     public static String browserUrl(Entry e) {
         if (e == null) {
             return null;
         }
-        String scheme = schemeFor(e.protocol);
+        int targetPort = e.browserPort > 0 ? e.browserPort : e.port;
+        Entry target = targetPort == e.port ? e : entryByPort(targetPort);
+        String scheme = schemeFor(target != null ? target.protocol : e.protocol);
         if (scheme == null) {
             return null;
         }
-        return scheme + "://" + normalizeHost(e.binding) + ":" + e.port;
+        String host = target != null ? target.binding : e.binding;
+        return scheme + "://" + normalizeHost(host) + ":" + targetPort;
     }
 
     /** Looks up the inventory entry for a port (null when unknown). */

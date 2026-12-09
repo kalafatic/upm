@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>UPM</title>
-<link rel="stylesheet" href="app.css?v=20261207-actions1">
+<link rel="stylesheet" href="app.css?v=20261209-models1">
 </head>
 <body>
 <header id="topbar">
@@ -19,6 +19,7 @@
     <button class="view-btn" data-view="architecture">Architecture</button>
     <button class="view-btn" data-view="monitoring">Monitoring</button>
     <button class="view-btn" data-view="gpu">GPU</button>
+    <button class="view-btn" data-view="models">Models</button>
     <button class="view-btn" data-view="ports">Ports</button>
     <button class="view-btn" data-view="workspaces">Workspaces</button>
     <button class="view-btn" data-view="operations">Operations</button>
@@ -188,6 +189,50 @@
     </div>
   </section>
 
+  <!-- ============================ MODELS ============================ -->
+  <section id="view-models" class="view">
+    <div class="panel">
+      <div class="panel-title">Model providers <span class="muted" id="model-provider-summary"></span>
+        <span class="spacer"></span>
+        <button class="btn btn-sm" id="btn-models-refresh">Refresh</button>
+      </div>
+      <div id="model-providers"></div>
+      <div class="muted" style="margin-top:6px">
+        Checked providers receive the model when the download completes. Unavailable providers
+        cannot be selected.
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-title">Download &amp; register</div>
+      <div class="row" style="gap:8px;flex-wrap:wrap">
+        <input id="model-ref" type="text" style="flex:1;min-width:340px"
+          placeholder="llama3.2:3b   ·   hf:owner/repo:Q4_K_M   ·   https://…/model.gguf">
+        <input id="model-name" type="text" style="width:220px" placeholder="Name override (optional)">
+        <button class="btn btn-primary" id="btn-model-download">Download &amp; Register</button>
+      </div>
+      <div class="muted" style="margin-top:6px">
+        Ollama registry names and <span class="mono">ollama.com/library/…</span> page URLs download
+        from registry.ollama.ai; <span class="mono">hf:…</span> from Hugging Face;
+        <span class="mono">http(s)</span> URLs directly (must point to a <span class="mono">.gguf</span>
+        file). The GGUF is downloaded once by UPM and registered with the checked providers.
+        Set <span class="mono">HF_TOKEN</span> for gated Hugging Face repositories.
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-title">Downloads <span class="muted" id="model-job-summary"></span></div>
+      <div id="model-jobs"></div>
+    </div>
+    <div class="panel">
+      <div class="panel-title">Installed models <span class="muted" id="model-installed-count"></span>
+        <span class="spacer"></span>
+        <select id="model-installed-provider" title="Filter by provider">
+          <option value="">All providers</option>
+        </select>
+      </div>
+      <div id="model-installed"></div>
+    </div>
+  </section>
+
   <!-- ============================ PORTS ============================ -->
   <section id="view-ports" class="view">
     <div class="panel">
@@ -297,6 +342,6 @@
 
 <script src="graph.js"></script>
 <script src="charts.js"></script>
-<script src="app.js?v=20261207-actions1"></script>
+<script src="app.js?v=20261209-models1"></script>
 </body>
 </html>

@@ -51,6 +51,17 @@ class PortActionsTest {
     }
 
     @Test
+    void browserUrl_enrApiTargetsTheWebControlCenter() {
+        // ENR's API (28780) is not a browser UI; the Web Control Center (28880) is.
+        assertEquals("http://localhost:28880", Ports.browserUrl(28780));
+        assertEquals("http://localhost:28880", Ports.browserUrl(28880));
+        assertTrue(Ports.checkAll().get("entries") instanceof List<?> rows
+                && rows.stream().anyMatch(r -> r instanceof Map<?, ?> m
+                && Integer.valueOf(28780).equals(m.get("port"))
+                && Integer.valueOf(28880).equals(m.get("browserPort"))));
+    }
+
+    @Test
     void browserUrl_rejectsNonHttp() {
         assertNull(Ports.browserUrl(38280)); // TRYST TCP
         assertNull(Ports.browserUrl(38480)); // TRYST WebSocket

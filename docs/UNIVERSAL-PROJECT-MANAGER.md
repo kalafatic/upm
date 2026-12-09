@@ -44,7 +44,7 @@ UniversalProjectManager/
 ## 2. User interface
 
 Navigation: **Dashboard · Projects · Architecture · Monitoring · GPU ·
-Ports · Workspaces · Operations · Settings**.
+Models · Ports · Workspaces · Operations · Settings**.
 
 - **Dashboard** — compact project table (name, type, git branch + clean/dirty
   state, build, tests, runtime, last operation, warnings) with small actions
@@ -66,7 +66,9 @@ Ports · Workspaces · Operations · Settings**.
 - **Ports** — expected-service inventory with status, protocol, process,
   PID, binding and last check; **Open ↗** on every row opens
   `http://localhost:<port>` in a new tab (HTTPS when the service protocol is
-  HTTPS; a specific non-loopback binding is preserved). Re-check, inspect and
+  HTTPS; a specific non-loopback binding is preserved). API ports may declare
+  a browser target: the ENR API (28780) opens the ENR Web Control Center
+  (28880), which is the usable browser interface. Re-check, inspect and
   protected kill actions remain in the context menu.
 - **Operations** — live operations with phase, module/test progress, live
   logs, cancel, error details and full history.
@@ -313,7 +315,49 @@ Sampling interval and history retention are configurable
 (Settings → Monitoring / `/api/metrics/config`); history buffers are
 bounded. GPU queries run at the sampling interval, never per refresh.
 
-## 15. GPU / VRAM management
+## 15. Model download and registration
+
+The **Models** view downloads a GGUF model once and registers it with the
+selected providers (checkbox table):
+
+- **References** — Ollama registry names (`llama3.2:3b`) and
+  `ollama.com/library/...` page URLs, Hugging Face (`hf:owner/repo:Q4_K_M`,
+  `hf.co/...`, explicit `.gguf` files) and direct `http(s)` URLs ending in
+  `.gguf`. Ollama manifests and Hugging Face file listings are resolved by UPM
+  itself; `HF_TOKEN` (or `HUGGING_FACE_HUB_TOKEN`) is used for gated
+  repositories.
+- **Providers** — Ollama (`ollama create` import of the downloaded GGUF), ENR
+  (`POST /api/v1/catalog/import`) and the UPM model store
+  (`state/models/*.gguf`). Only checked, reachable providers are targeted.
+  ENR import requires the ENR runtime to read the UPM store path (same host);
+  Ollama import uses the GGUF, so registry template/parameter layers are not
+  copied (GGUF-embedded metadata is used).
+- **Verification** — SHA-256 from the registry/manifest (or Hugging Face LFS)
+  is verified after the download; resume via `Range` is supported for partial
+  downloads.
+- **Jobs** — background jobs with bytes/percent, per-provider states
+  (PENDING/REGISTERING/DONE/SKIPPED/FAILED), messages and cancellation. The
+  download is staged in the UPM store and removed after successful
+  registration unless "UPM model store" is selected.
+- **Installed models** — live lists from Ollama `/api/tags`, ENR
+  `/api/v1/catalog/models` and the UPM store, with provider-specific removal
+  (Ollama `/api/delete`, ENR catalog DELETE, local file deletion).
+- **Safety** — only http(s) sources, sanitized provider-safe names, removal
+  restricted to known providers/the UPM store, no shell construction beyond
+  the fixed `ollama create NAME -f MODEFILE` invocation.
+
+API: `GET /api/models`, `POST /api/models/download`
+(`{ref, name?, targets[]}`), `GET /api/models/jobs`,
+`POST /api/models/jobs/{id}/cancel`, `POST /api/models/remove`
+(`{provider, id}`).
+
+Real validation: `all-minilm:22m` (45,949,216 bytes, SHA-256
+`797b70c4…4662`) was downloaded from registry.ollama.ai and registered with
+the UPM store, ENR and Ollama; all three reported DONE, and removal from all
+three succeeded. `smollm:135m` was already installed in ENR/Ollama and was
+correctly SKIPPED there.
+
+## 16. GPU / VRAM management
 
 The **GPU** view is a UPM-owned management surface (independent from Forge):
 

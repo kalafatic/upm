@@ -23,6 +23,8 @@ let state = {
   settings: {},
   gpu: null,
   gpuDiag: null,
+  models: null,
+  modelJobs: [],
   // Immediate, per-project/per-action feedback (survives snapshots).
   actionFeedback: {},
 };
@@ -508,6 +510,7 @@ function switchView(name) {
     b.classList.toggle("active", b.dataset.view === name));
   renderIfVisible();
   if (name === "gpu") loadGpu(false);
+  if (name === "models") loadModels(true);
 }
 
 function renderIfVisible() {
@@ -517,6 +520,7 @@ function renderIfVisible() {
     case "architecture": renderArchitecture(); break;
     case "monitoring": renderMonitoring(); break;
     case "gpu": renderGpu(); break;
+    case "models": renderModels(); break;
     case "ports": renderPorts(); break;
     case "workspaces": renderWorkspaces(); break;
     case "operations": renderOperations(); break;
@@ -530,6 +534,7 @@ function renderAll() {
   renderArchitecture();
   renderMonitoring();
   renderGpu();
+  renderModels();
   renderWorkspaces();
   renderOperations();
   renderSettings();
@@ -3255,6 +3260,22 @@ document.addEventListener("click", (e) => {
     downloadFTest(fmt, scope, { runId: runId ? Number(runId) : undefined });
     return;
   }
+  const modelRemove = e.target.closest("[data-model-remove]");
+  if (modelRemove) {
+    const idx = modelRemove.dataset.modelRemove.indexOf("|");
+    const provider = modelRemove.dataset.modelRemove.slice(0, idx);
+    const id = modelRemove.dataset.modelRemove.slice(idx + 1);
+    confirmModelRemove(provider, id);
+    return;
+  }
+  const modelCancel = e.target.closest("[data-model-cancel]");
+  if (modelCancel) {
+    api("/api/models/jobs/" + encodeURIComponent(modelCancel.dataset.modelCancel) + "/cancel",
+      { method: "POST" })
+      .then(() => { toast("info", "Model download", "Cancellation requested"); refreshModelJobs(); })
+      .catch((er) => toast("error", "Cancel failed", er.message));
+    return;
+  }
   const gpuUnloadBtn = e.target.closest("[data-gpu-unload]");
   if (gpuUnloadBtn) {
     const [rt, model] = gpuUnloadBtn.dataset.gpuUnload.split("|");
@@ -3325,6 +3346,9 @@ document.querySelectorAll(".view-btn").forEach((b) => {
 
 $("#btn-refresh").onclick = () => refreshState();
 $("#btn-check-running").onclick = () => checkRunning(null);
+$("#btn-models-refresh").onclick = () => loadModels(true);
+$("#btn-model-download").onclick = () => startModelDownload();
+$("#model-installed-provider").onchange = () => renderModelInstalled();
 $("#btn-gpu-refresh").onclick = () => loadGpu(true);
 $("#btn-gpu-release").onclick = () => gpuReleaseIdle();
 $("#btn-gpu-unload-all").onclick = () => gpuUnloadAll();
@@ -3731,6 +3755,272 @@ function renderGpuDiagnostics() {
   for (const n of (d.notes || [])) {
     box.appendChild(el("div", "muted", "• " + n));
   }
+}
+
+
+// ================================================================ MODELS
+
+const MODEL_TARGETS_KEY = "upm.modelTargets";
+const MODEL_TERMINAL = new Set(["COMPLETED", "FAILED", "CANCELLED"]);
+let modelsLoading = false;
+
+async function loadModels(force) {
+  if (modelsLoading) return;
+  modelsLoading = true;
+  try {
+    state.models = await api("/api/models" + (force ? "?refresh=1" : ""));
+    state.modelJobs = state.models.jobs || [];
+    if (activeView === "models") renderModels();
+  } catch (e) {
+    if (activeView === "models") {
+      $("#model-providers").innerHTML = '<p class="err-text">Model providers unavailable: '
+        + esc(e.message) + "</p>";
+    }
+  } finally {
+    modelsLoading = false;
+  }
+}
+
+async function refreshModelJobs() {
+  try {
+    const r = await api("/api/models/jobs");
+    const jobs = r.jobs || [];
+    const prev = new Map((state.modelJobs || []).map((j) => [j.id, j.status]));
+    state.modelJobs = jobs;
+    if (state.models) state.models.jobs = jobs;
+    if (activeView === "models") renderModelJobs();
+    const finished = jobs.some((j) => MODEL_TERMINAL.has(j.status)
+      && prev.has(j.id) && !MODEL_TERMINAL.has(prev.get(j.id)));
+    if (finished) {
+      await loadModels(true);
+    }
+  } catch (e) {
+    // transient; the next poll retries
+  }
+}
+
+function modelSelection(providers) {
+  const available = new Set(providers.filter((p) => p.available).map((p) => p.id));
+  let stored = null;
+  try {
+    stored = JSON.parse(localStorage.getItem(MODEL_TARGETS_KEY) || "null");
+  } catch (e) {
+    stored = null;
+  }
+  if (Array.isArray(stored)) {
+    return new Set(stored.filter((id) => available.has(id)));
+  }
+  return new Set(providers.filter((p) => p.available && p.defaultSelected).map((p) => p.id));
+}
+
+function persistModelSelection() {
+  const ids = [...document.querySelectorAll("[data-model-target]:checked")]
+    .map((cb) => cb.dataset.modelTarget);
+  try {
+    localStorage.setItem(MODEL_TARGETS_KEY, JSON.stringify(ids));
+  } catch (e) {
+    // storage unavailable
+  }
+  const summary = $("#model-provider-summary");
+  if (summary) {
+    summary.textContent = ids.length ? "· " + ids.length + " selected" : "· none selected";
+  }
+}
+
+function modelProviderLabel(id) {
+  const p = ((state.models && state.models.providers) || []).find((x) => x.id === id);
+  return p ? p.name : id;
+}
+
+function renderModels() {
+  if (activeView !== "models") return;
+  const m = state.models;
+  if (!m) {
+    $("#model-providers").innerHTML = '<p class="muted">Loading model providers…</p>';
+    return;
+  }
+  renderModelProviders(m.providers || []);
+  renderModelJobs();
+  renderModelInstalled();
+}
+
+function renderModelProviders(providers) {
+  const selected = modelSelection(providers);
+  const box = $("#model-providers");
+  box.innerHTML = "";
+  const t = el("table", "tbl");
+  t.innerHTML = "<thead><tr><th>Register</th><th>Provider</th><th>Kind</th><th>Endpoint</th>"
+    + "<th>Status</th><th>Installed</th><th>Capabilities</th></tr></thead>";
+  const tb = el("tbody");
+  for (const p of providers) {
+    const tr = el("tr", p.available ? "" : "pm-dim");
+    const caps = (p.capabilities || []).join(", ");
+    tr.innerHTML =
+      '<td><input type="checkbox" data-model-target="' + esc(p.id) + '"'
+        + (selected.has(p.id) ? " checked" : "")
+        + (p.available ? "" : " disabled") + "></td>"
+      + "<td><b>" + esc(p.name) + "</b></td>"
+      + "<td><span class='tag'>" + esc(p.kind) + "</span></td>"
+      + "<td class='mono'>" + esc(p.endpoint || "—") + "</td>"
+      + "<td>" + (p.available
+        ? '<span class="badge tone-ok">available</span>'
+        : '<span class="badge tone-err">unavailable</span>')
+        + " <span class='muted'>" + esc(p.detail || "") + "</span></td>"
+      + "<td class='mono'>" + (p.installed || 0) + "</td>"
+      + "<td class='muted'>" + esc(caps) + "</td>";
+    tb.appendChild(tr);
+  }
+  t.appendChild(tb);
+  box.appendChild(t);
+  box.querySelectorAll("[data-model-target]").forEach((cb) => {
+    cb.onchange = persistModelSelection;
+  });
+  persistModelSelection();
+}
+
+function renderModelJobs() {
+  const jobs = state.modelJobs || [];
+  $("#model-job-summary").textContent = jobs.length ? "(" + jobs.length + ")" : "";
+  const box = $("#model-jobs");
+  box.innerHTML = "";
+  if (!jobs.length) {
+    box.appendChild(el("p", "muted", "No model downloads yet."));
+    return;
+  }
+  const t = el("table", "tbl");
+  t.innerHTML = "<thead><tr><th>Model</th><th>Status</th><th>Progress</th><th>Targets</th>"
+    + "<th>Message</th><th></th></tr></thead>";
+  const tb = el("tbody");
+  for (const j of jobs) {
+    const term = MODEL_TERMINAL.has(j.status);
+    const tone = j.status === "COMPLETED" ? "ok" : j.status === "FAILED" ? "err" : "warn";
+    const pct = j.percent >= 0 ? j.percent : 0;
+    const prog = '<div class="progress' + (j.percent < 0 && !term ? " indeterminate" : "")
+      + '"><div class="fill" style="width:' + pct + '%"></div></div>'
+      + '<div class="muted" style="font-size:10px">'
+      + (j.bytesTotal > 0 ? fmtMb(j.bytesDone) + " / " + fmtMb(j.bytesTotal) : fmtMb(j.bytesDone))
+      + (j.percent >= 0 ? " · " + j.percent + "%" : "") + "</div>";
+    const targets = (j.targets || []).map((tr2) => {
+      const tt = tr2.state === "DONE" ? "ok" : tr2.state === "FAILED" ? "err"
+        : tr2.state === "SKIPPED" ? "muted" : "warn";
+      return '<span class="badge tone-' + tt + '" title="' + esc(tr2.message || "") + '">'
+        + esc(modelProviderLabel(tr2.id)) + ": " + esc(tr2.state) + "</span>";
+    }).join(" ");
+    const tr = el("tr", "tone-" + tone);
+    tr.innerHTML = "<td><b>" + esc(j.name || j.ref) + "</b>"
+      + (j.name && j.ref !== j.name ? "<div class='muted mono' style='font-size:10px'>"
+        + esc(j.ref) + "</div>" : "") + "</td>"
+      + "<td><span class='badge tone-" + tone + "'>" + esc(j.status) + "</span></td>"
+      + "<td style='min-width:140px'>" + prog + "</td>"
+      + "<td>" + targets + "</td>"
+      + "<td class='muted' title='" + esc(j.message || "") + "'>"
+        + esc(shortText(j.message || "", 110)) + "</td>"
+      + '<td>' + (term ? "" : '<button class="btn btn-sm" data-model-cancel="'
+        + esc(j.id) + '">Cancel</button>') + "</td>";
+    tb.appendChild(tr);
+  }
+  t.appendChild(tb);
+  box.appendChild(t);
+}
+
+function renderModelInstalled() {
+  const installed = (state.models && state.models.installed) || {};
+  const sel = $("#model-installed-provider");
+  const current = sel.value;
+  sel.innerHTML = '<option value="">All providers</option>';
+  for (const id of Object.keys(installed)) {
+    const o = document.createElement("option");
+    o.value = id;
+    o.textContent = modelProviderLabel(id);
+    sel.appendChild(o);
+  }
+  if (current && [...sel.options].some((o) => o.value === current)) {
+    sel.value = current;
+  }
+  const filter = sel.value;
+  const box = $("#model-installed");
+  box.innerHTML = "";
+  const rows = [];
+  for (const [provider, list] of Object.entries(installed)) {
+    if (filter && filter !== provider) continue;
+    for (const m of (list || [])) {
+      rows.push({ provider, m });
+    }
+  }
+  $("#model-installed-count").textContent = "(" + rows.length + ")";
+  if (!rows.length) {
+    box.appendChild(el("p", "muted", "No installed models for this filter."));
+    return;
+  }
+  const t = el("table", "tbl");
+  t.innerHTML = "<thead><tr><th>Provider</th><th>Model</th><th>Size</th>"
+    + "<th>Digest / source</th><th></th></tr></thead>";
+  const tb = el("tbody");
+  for (const { provider, m } of rows) {
+    const digest = m.digest ? String(m.digest).slice(0, 16) + "…"
+      : (m.source || m.path || "—");
+    const tr = el("tr");
+    tr.innerHTML = "<td><span class='tag'>" + esc(modelProviderLabel(provider)) + "</span></td>"
+      + "<td><b>" + esc(m.name || m.id) + "</b></td>"
+      + "<td class='mono'>" + (m.size > 0 ? fmtMb(m.size) : "—") + "</td>"
+      + "<td class='muted mono'>" + esc(digest) + "</td>"
+      + "<td><button class='btn btn-sm' data-model-remove='"
+        + esc(provider + "|" + (m.id || m.name)) + "'>Remove</button></td>";
+    tb.appendChild(tr);
+  }
+  t.appendChild(tb);
+  box.appendChild(t);
+}
+
+async function startModelDownload() {
+  const ref = $("#model-ref").value.trim();
+  const name = $("#model-name").value.trim();
+  if (!ref) {
+    toast("error", "Download model", "Enter an Ollama name, hf: reference or http(s) URL");
+    return;
+  }
+  const targets = [...document.querySelectorAll("[data-model-target]:checked")]
+    .map((cb) => cb.dataset.modelTarget);
+  if (!targets.length) {
+    toast("error", "Download model", "Select at least one provider");
+    return;
+  }
+  try {
+    const job = await api("/api/models/download", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ref: ref, name: name, targets: targets }),
+    });
+    toast("info", "Model download", (job.name || ref) + " started");
+    $("#model-ref").value = "";
+    state.modelJobs = [job].concat(state.modelJobs || []);
+    if (state.models) state.models.jobs = state.modelJobs;
+    renderModelJobs();
+    refreshModelJobs();
+  } catch (e) {
+    toast("error", "Download failed", e.message);
+  }
+}
+
+function confirmModelRemove(provider, id) {
+  confirmDialog("Remove model",
+    "Remove <b>" + esc(id) + "</b> from <b>" + esc(modelProviderLabel(provider)) + "</b>?<br><br>"
+    + (provider === "local"
+      ? "The file is deleted from the UPM model store."
+      : "The provider's copy is deleted; other providers are not affected."),
+    async () => {
+      try {
+        await api("/api/models/remove", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ provider: provider, id: id }),
+        });
+        toast("success", "Model removed", id + " (" + provider + ")");
+        await loadModels(true);
+      } catch (e) {
+        toast("error", "Remove failed", e.message);
+      }
+    });
 }
 
 // ================================================================ ARCHITECTURE
@@ -4303,7 +4593,9 @@ function portRowFromEvent(ev) {
 function portBrowserUrl(e) {
   const proto = (e.protocol || "").toLowerCase();
   const scheme = proto === "https" ? "https" : "http";
-  return scheme + "://" + portUrlHost(e.binding) + ":" + e.port;
+  // API-only ports can declare the UI target (ENR API 28780 → Web UI 28880).
+  const port = e.browserPort && Number(e.browserPort) > 0 ? Number(e.browserPort) : e.port;
+  return scheme + "://" + portUrlHost(e.binding) + ":" + port;
 }
 
 function portUrlHost(binding) {
@@ -4331,6 +4623,13 @@ function portOpenLink(e) {
     : " (protocol " + p + " — the browser will attempt HTTP)";
   if (e.status === "READY") {
     note += " (port is not currently listening)";
+  }
+  if (e.browserPort) {
+    const target = ((portsData && portsData.entries) || [])
+      .find((x) => Number(x.port) === Number(e.browserPort));
+    if (!target || target.status !== "RUNNING") {
+      note += " (UI port " + e.browserPort + " is not listening)";
+    }
   }
   return '<a class="btn btn-sm port-open" href="' + esc(url) + '" target="_blank" rel="noopener"'
     + ' title="Open ' + esc(url) + ' in a new tab' + esc(note) + '">Open ↗</a>';
@@ -4794,3 +5093,10 @@ setInterval(() => {
   if (activeView !== "gpu" || document.hidden) return;
   loadGpu(false);
 }, 5000);
+
+// Model download progress (only while a non-terminal job exists)
+setInterval(() => {
+  if (activeView !== "models" || document.hidden) return;
+  const jobs = state.modelJobs || [];
+  if (jobs.some((j) => !MODEL_TERMINAL.has(j.status))) refreshModelJobs();
+}, 1500);
