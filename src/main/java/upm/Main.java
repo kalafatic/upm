@@ -77,6 +77,7 @@ public final class Main {
         Proc proc = new Proc(app, state);
         EnrProxy enr = new EnrProxy(state);
         Gpu gpu = new Gpu(app, state, enr);
+        Models models = new Models(app, state, enr);
         Ops ops = new Ops(app, state, proc, gpu);
         Metrics metrics = new Metrics(gpu);
         metrics.configure(app.monitorRefreshMs, 3600);
@@ -88,7 +89,7 @@ public final class Main {
         reconcile(state, proc);
 
         if (app.webServerEnabled && app.webServerAutoStart) {
-            Server server = new Server(app, state, ops, proc, diag, enr, dash, metrics, store, gpu);
+            Server server = new Server(app, state, ops, proc, diag, enr, dash, metrics, store, gpu, models);
             serverRef = server;
             server.start();
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {

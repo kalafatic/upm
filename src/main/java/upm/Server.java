@@ -41,6 +41,7 @@ public final class Server {
     private final WsStore store;
     private final Scanner scanner;
     private final Gpu gpu;
+    private final Models models;
 
     private HttpServer http;
     private final CopyOnWriteArrayList<SseClient> sseClients = new CopyOnWriteArrayList<>();
@@ -84,7 +85,8 @@ public final class Server {
     }
 
     public Server(App app, State state, Ops ops, Proc proc, Diag diag,
-            EnrProxy enr, Dash dash, Metrics metrics, WsStore store, Gpu gpu) {
+            EnrProxy enr, Dash dash, Metrics metrics, WsStore store, Gpu gpu,
+            Models models) {
         this.app = app;
         this.state = state;
         this.ops = ops;
@@ -95,6 +97,7 @@ public final class Server {
         this.metrics = metrics;
         this.store = store;
         this.gpu = gpu;
+        this.models = models;
         this.scanner = new Scanner(store, Main.currentConfig.workspaceId);
     }
 
@@ -431,6 +434,10 @@ public final class Server {
                 metricsHistoryRoute(ex);
             } else if ("/api/metrics/config".equals(path)) {
                 metricsConfigRoute(ex, method);
+            } else if ("/api/models".equals(path)) {
+                modelsRoute(ex, method, "");
+            } else if (path.startsWith("/api/models/")) {
+                modelsRoute(ex, method, path.substring("/api/models/".length()));
             } else if ("/api/gpu".equals(path)) {
                 gpuRoute(ex, method, "");
             } else if (path.startsWith("/api/gpu/")) {
@@ -2296,6 +2303,89 @@ public final class Server {
     }
 
     // ------------------------------------------------------------------ llm
+
+    // -------------------------------------------------------------- models
+
+    private void modelsRoute(HttpExchange ex, String method, String rest) throws IOException {
+        if (models == null) {
+            json(ex, 503, err("Model management is not available in this instance."));
+            return;
+        }
+        String[] seg = rest.isEmpty() ? new String[0] : rest.split("/");
+        try {
+            if (seg.length == 0) {
+                if (!"GET".equals(method)) {
+                    json(ex, 405, err("Method not allowed"));
+                    return;
+                }
+                json(ex, 200, models.status());
+                return;
+            }
+            switch (seg[0]) {
+                case "providers" -> {
+                    if (!"GET".equals(method)) {
+                        json(ex, 405, err("Method not allowed"));
+                        return;
+                    }
+                    json(ex, 200, Map.of("providers", models.providers()));
+                }
+                case "installed" -> {
+                    if (!"GET".equals(method)) {
+                        json(ex, 405, err("Method not allowed"));
+                        return;
+                    }
+                    json(ex, 200, models.installedAll());
+                }
+                case "jobs" -> {
+                    if (seg.length == 1 && "GET".equals(method)) {
+                        json(ex, 200, Map.of("jobs", models.jobs()));
+                        return;
+                    }
+                    if (seg.length == 3 && "cancel".equals(seg[2]) && "POST".equals(method)) {
+                        boolean ok = models.cancel(seg[1]);
+                        if (ok) {
+                            json(ex, 200, Map.of("ok", true, "id", seg[1]));
+                        } else {
+                            json(ex, 404, err("Unknown or finished job: " + seg[1]));
+                        }
+                        return;
+                    }
+                    json(ex, 405, err("Method not allowed"));
+                }
+                case "download" -> {
+                    if (!"POST".equals(method)) {
+                        json(ex, 405, err("Method not allowed"));
+                        return;
+                    }
+                    Map<String, Object> body = readBody(ex);
+                    Map<String, Object> result = models.start(Json.str(body, "ref", ""),
+                            Json.str(body, "name", ""), Json.strList(body, "targets"));
+                    if (result.get("error") != null) {
+                        json(ex, 400, result);
+                    } else {
+                        json(ex, 200, result);
+                    }
+                }
+                case "remove" -> {
+                    if (!"POST".equals(method)) {
+                        json(ex, 405, err("Method not allowed"));
+                        return;
+                    }
+                    Map<String, Object> body = readBody(ex);
+                    Map<String, Object> result = models.remove(Json.str(body, "provider", ""),
+                            Json.str(body, "id", ""));
+                    if (result.get("error") != null) {
+                        json(ex, 400, result);
+                    } else {
+                        json(ex, 200, result);
+                    }
+                }
+                default -> json(ex, 404, err("Unknown models path: " + rest));
+            }
+        } catch (RuntimeException e) {
+            json(ex, 500, err("Model operation failed: " + e.getMessage()));
+        }
+    }
 
     // ---------------------------------------------------------------- gpu
 

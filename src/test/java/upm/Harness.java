@@ -55,11 +55,12 @@ final class Harness implements AutoCloseable {
         Proc proc = new Proc(app, state);
         EnrProxy enr = new EnrProxy(state);
         Gpu gpu = new Gpu(app, state, enr);
+        Models models = new Models(app, state, enr);
         Ops ops = new Ops(app, state, proc, gpu);
         Metrics metrics = new Metrics(gpu);
         Diag diag = new Diag(state, proc);
         Dash dash = new Dash(app);
-        Server server = new Server(app, state, ops, proc, diag, enr, dash, metrics, store, gpu);
+        Server server = new Server(app, state, ops, proc, diag, enr, dash, metrics, store, gpu, models);
         return new Harness(tmp, app, store, state, proc, ops, metrics, enr, gpu, diag, dash,
                 server);
     }

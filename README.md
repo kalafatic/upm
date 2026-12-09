@@ -17,6 +17,10 @@ from one simple dashboard.
 - **Live system monitoring** — CPU (per-core), RAM, NVIDIA GPU/VRAM/temperature/
   power, network, per-process metrics, historical charts, local LLM monitoring
   (ENR runtime and Ollama, model inventory, sessions, token throughput).
+- **Model management** — download GGUF models from the Ollama registry,
+  Hugging Face or direct URLs once, verify them, and register them with
+  checked providers (Ollama, ENR, UPM store), with progress, cancellation and
+  provider-specific removal.
 - **GPU / VRAM management** — independent UPM implementation: GPU and per-process
   VRAM inventory, ENR and Ollama model unloading, verified physical VRAM recovery
   (before/after `nvidia-smi`), safe release of idle models, unmanaged-process

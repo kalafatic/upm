@@ -110,14 +110,20 @@ public final class EnrProxy {
     private static boolean isSafeGet(String path) {
         return path.startsWith("/health") || path.startsWith("/status")
                 || path.startsWith("/models") || path.startsWith("/devices")
-                || path.startsWith("/metrics") || path.startsWith("/sessions");
+                || path.startsWith("/metrics") || path.startsWith("/sessions")
+                || path.startsWith("/catalog/models");
     }
 
     public Map<String, Object> post(String subPath, String body) {
+        return post(subPath, body, 60000);
+    }
+
+    public Map<String, Object> post(String subPath, String body, int readTimeoutMs) {
         if (base() == null) {
             return err("ENR not configured");
         }
-        boolean allowed = subPath.equals("/models/load") || subPath.equals("/models/unload");
+        boolean allowed = subPath.equals("/models/load") || subPath.equals("/models/unload")
+                || subPath.equals("/catalog/import") || subPath.equals("/catalog/pull");
         if (!allowed) {
             return err("ENR action not allowed through UPM");
         }
@@ -126,7 +132,7 @@ public final class EnrProxy {
             try {
                 HttpURLConnection conn = (HttpURLConnection) new URL(base + subPath).openConnection();
                 conn.setConnectTimeout(4000);
-                conn.setReadTimeout(60000);
+                conn.setReadTimeout(readTimeoutMs);
                 conn.setRequestMethod("POST");
                 conn.setRequestProperty("Content-Type", "application/json");
                 conn.setDoOutput(true);
@@ -145,6 +151,47 @@ public final class EnrProxy {
                     }
                     // A structured error from the provider is authoritative; do
                     // not let a 404 from the alternate API family mask it.
+                    last = parsed;
+                } catch (Exception e) {
+                    if (last == null) {
+                        last = err(resp);
+                        last.put("httpCode", code);
+                    }
+                }
+            } catch (IOException e) {
+                if (last == null) {
+                    last = err("ENR request failed: " + e.getMessage());
+                }
+            }
+        }
+        return last == null ? err("ENR unreachable at " + String.join(" or ", bases())) : last;
+    }
+
+    /** DELETE for model removal (only catalog models are exposed). */
+    public Map<String, Object> delete(String subPath, int readTimeoutMs) {
+        if (base() == null) {
+            return err("ENR not configured");
+        }
+        if (!subPath.startsWith("/catalog/models/")) {
+            return err("ENR delete not allowed through UPM");
+        }
+        Map<String, Object> last = null;
+        for (String base : bases()) {
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL(base + subPath).openConnection();
+                conn.setConnectTimeout(4000);
+                conn.setReadTimeout(readTimeoutMs);
+                conn.setRequestMethod("DELETE");
+                int code = conn.getResponseCode();
+                InputStream in = code >= 200 && code < 300
+                        ? conn.getInputStream() : conn.getErrorStream();
+                String resp = in == null ? "" : new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                conn.disconnect();
+                try {
+                    Map<String, Object> parsed = Json.obj(Json.parse(resp));
+                    if (code >= 200 && code < 300) {
+                        return parsed;
+                    }
                     last = parsed;
                 } catch (Exception e) {
                     if (last == null) {
