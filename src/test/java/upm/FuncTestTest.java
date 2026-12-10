@@ -154,7 +154,7 @@ class FuncTestTest {
     @Test
     void versionStep_supported_passes() {
         assertEquals(FuncTest.Status.PASS,
-                FuncTest.versionStepStatus(new FuncTest.ExecResult(0, "ENR 2.6.11\n", "")));
+                FuncTest.versionStepStatus(new FuncTest.ExecResult(0, "ENR 2.6.12\n", "")));
     }
 
     @Test
